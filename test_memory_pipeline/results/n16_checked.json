@@ -1,0 +1,179 @@
+{
+  "config": {
+    "config": null,
+    "gpu_ids": "0,1",
+    "n": 16,
+    "dim": 2,
+    "dis_type": "linear",
+    "dis": 1.0,
+    "J": 1.0,
+    "delta": 0.1,
+    "seed": 42,
+    "qmax": 8,
+    "lmax": 0.15,
+    "cutoff": 1e-06,
+    "ckpt_step": 3,
+    "batch_size": null,
+    "t_val": 0.0,
+    "rtol": 1e-06,
+    "atol": 1e-06,
+    "solver": "dopri5",
+    "substeps": 32,
+    "reverse_max_step": null,
+    "replay_max_points": 1024,
+    "diagnostics": true,
+    "no_prefetch": false,
+    "warmup": 1,
+    "repeats": 2,
+    "compare_original": false,
+    "output": "test_memory_pipeline/results/n16_checked.json"
+  },
+  "environment": {
+    "torch": "2.9.1",
+    "cuda": "12.9",
+    "gpu_names": {
+      "0": "NVIDIA A100-SXM4-40GB",
+      "1": "NVIDIA A100-SXM4-40GB"
+    },
+    "git_commit": "c0217db9ea843cc902808a36481acecf0aaeb33b",
+    "source_sha256": "edf3d037541b5b6b146c2f58a147e0919e2c46f5c3ea0760b8757be04ce5c29f"
+  },
+  "results": [
+    {
+      "implementation": "coupled_memory",
+      "repeat": 0,
+      "wall_s": 7.364497736096382,
+      "imbalance": 1.0000003576278687,
+      "elapsed_s": 7.3638250678777695,
+      "steps_evolved": 7,
+      "converged": false,
+      "H2_offdiag_max": 0.8625702857971191,
+      "H4_offdiag_max": 0.050817735493183136,
+      "checkpoint_count": 4,
+      "checkpoint_cpu_bytes": 1052672,
+      "checkpoint_gpu_bytes": 0,
+      "pinned_staging_bytes": 526336,
+      "gpu_staging_bytes": 526336,
+      "timing": {
+        "forward_joint_s": 0.7417867332696915,
+        "time_evo_s": 4.000961780548096e-05,
+        "backward_pipeline_s": 6.604767397046089,
+        "backward_joint_s": 5.373082779347897,
+        "segment_wait_s": 1.2302230596542358,
+        "h_recompute_gpu_s": 2.939651062011719,
+        "h2d_copy_gpu_s": 0.00019359999895095825,
+        "d2d_copy_gpu_s": 0.0018391040116548538,
+        "total_s": 7.3638250678777695
+      },
+      "nfe": {
+        "forward_joint": 302,
+        "recompute_h": 1416,
+        "backward_joint": 1416
+      },
+      "ode_solves": {
+        "forward_joint": 7,
+        "recompute_h": 177,
+        "backward_joint": 177
+      },
+      "transfers": {
+        "h2d_bytes": 789504,
+        "d2d_bytes": 47370240
+      },
+      "solver": "dopri5",
+      "substeps": 32,
+      "reverse_max_step": 0.0008675017507499619,
+      "replay_steps": 177,
+      "segment_trajectory_max_bytes": 23685120,
+      "backward_h_check_passed": true,
+      "h_step_roundtrip_max_abs": 8.106231689453125e-05,
+      "h_step_roundtrip_max_scaled": 5.996703147888184,
+      "diagnostics": {
+        "h_step_roundtrip_max_abs": 8.106231689453125e-05,
+        "recompute_endpoint_max_abs": 0.0004482269287109375,
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 5.996703147888184,
+        "operator_roundtrip_max_abs": 4.649162292480469e-05
+      },
+      "initial_allocated_bytes": {
+        "0": 8519680,
+        "1": 8519680
+      },
+      "peak_allocated_bytes": {
+        "0": 83353600,
+        "1": 227511296
+      },
+      "peak_increment_bytes": {
+        "0": 74833920,
+        "1": 218991616
+      }
+    },
+    {
+      "implementation": "coupled_memory",
+      "repeat": 1,
+      "wall_s": 7.302395172417164,
+      "imbalance": 1.0000003576278687,
+      "elapsed_s": 7.3019630908966064,
+      "steps_evolved": 7,
+      "converged": false,
+      "H2_offdiag_max": 0.8625702857971191,
+      "H4_offdiag_max": 0.050817735493183136,
+      "checkpoint_count": 4,
+      "checkpoint_cpu_bytes": 1052672,
+      "checkpoint_gpu_bytes": 0,
+      "pinned_staging_bytes": 526336,
+      "gpu_staging_bytes": 526336,
+      "timing": {
+        "forward_joint_s": 0.7374614700675011,
+        "time_evo_s": 3.952533006668091e-05,
+        "backward_pipeline_s": 6.551471330225468,
+        "backward_joint_s": 5.323039658367634,
+        "segment_wait_s": 1.2274955287575722,
+        "h_recompute_gpu_s": 2.9319977111816407,
+        "h2d_copy_gpu_s": 0.0001847039982676506,
+        "d2d_copy_gpu_s": 0.0017745920568704606,
+        "total_s": 7.3019630908966064
+      },
+      "nfe": {
+        "forward_joint": 302,
+        "recompute_h": 1416,
+        "backward_joint": 1416
+      },
+      "ode_solves": {
+        "forward_joint": 7,
+        "recompute_h": 177,
+        "backward_joint": 177
+      },
+      "transfers": {
+        "h2d_bytes": 789504,
+        "d2d_bytes": 47370240
+      },
+      "solver": "dopri5",
+      "substeps": 32,
+      "reverse_max_step": 0.0008675017507499619,
+      "replay_steps": 177,
+      "segment_trajectory_max_bytes": 23685120,
+      "backward_h_check_passed": true,
+      "h_step_roundtrip_max_abs": 8.106231689453125e-05,
+      "h_step_roundtrip_max_scaled": 5.996703147888184,
+      "diagnostics": {
+        "h_step_roundtrip_max_abs": 8.106231689453125e-05,
+        "recompute_endpoint_max_abs": 0.0004482269287109375,
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 5.996703147888184,
+        "operator_roundtrip_max_abs": 4.649162292480469e-05
+      },
+      "initial_allocated_bytes": {
+        "0": 17039360,
+        "1": 8519680
+      },
+      "peak_allocated_bytes": {
+        "0": 91873280,
+        "1": 227511296
+      },
+      "peak_increment_bytes": {
+        "0": 74833920,
+        "1": 218991616
+      }
+    }
+  ]
+}

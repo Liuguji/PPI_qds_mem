@@ -1,0 +1,92 @@
+{
+  "config": {
+    "config": null,
+    "gpu_ids": "0,1",
+    "n": 16,
+    "dim": 2,
+    "dis_type": "linear",
+    "dis": 1.0,
+    "J": 1.0,
+    "delta": 0.1,
+    "seed": 42,
+    "qmax": 8,
+    "lmax": 0.15,
+    "cutoff": 1e-06,
+    "ckpt_step": 3,
+    "batch_size": null,
+    "t_val": 0.0,
+    "rtol": 1e-06,
+    "atol": 1e-06,
+    "solver": "rk4",
+    "substeps": 32,
+    "no_prefetch": false,
+    "warmup": 0,
+    "repeats": 1,
+    "compare_original": false,
+    "output": "test_memory_pipeline/results/coupled_n16_final.json"
+  },
+  "environment": {
+    "torch": "2.9.1",
+    "cuda": "12.9",
+    "gpu_names": {
+      "0": "NVIDIA A100-SXM4-40GB",
+      "1": "NVIDIA A100-SXM4-40GB"
+    },
+    "git_commit": "c0217db9ea843cc902808a36481acecf0aaeb33b"
+  },
+  "results": [
+    {
+      "implementation": "coupled_memory",
+      "repeat": 0,
+      "wall_s": 5.102708034217358,
+      "imbalance": 1.0000602006912231,
+      "elapsed_s": 5.101251803338528,
+      "steps_evolved": 7,
+      "converged": false,
+      "H2_offdiag_max": 0.8625586032867432,
+      "H4_offdiag_max": 0.05081693455576897,
+      "checkpoint_count": 4,
+      "checkpoint_cpu_bytes": 1052672,
+      "checkpoint_gpu_bytes": 0,
+      "pinned_staging_bytes": 526336,
+      "gpu_staging_bytes": 526336,
+      "timing": {
+        "forward_joint_s": 1.9694238901138306,
+        "time_evo_s": 0.0001187250018119812,
+        "backward_pipeline_s": 3.0207095220685005,
+        "backward_joint_s": 2.610238656401634,
+        "segment_wait_s": 0.4083748459815979,
+        "h_recompute_gpu_s": 1.4949499053955078,
+        "h2d_copy_gpu_s": 0.00024534400552511215,
+        "d2d_copy_gpu_s": 0.0010455039888620378,
+        "total_s": 5.101251803338528
+      },
+      "nfe": {
+        "forward_joint": 896,
+        "recompute_h": 896,
+        "backward_joint": 896
+      },
+      "ode_solves": {
+        "forward_joint": 7,
+        "recompute_h": 7,
+        "backward_joint": 7
+      },
+      "transfers": {
+        "h2d_bytes": 789504,
+        "d2d_bytes": 2631680
+      },
+      "initial_allocated_bytes": {
+        "0": 0,
+        "1": 0
+      },
+      "peak_allocated_bytes": {
+        "0": 15621632,
+        "1": 132735488
+      },
+      "peak_increment_bytes": {
+        "0": 15621632,
+        "1": 132735488
+      }
+    }
+  ]
+}

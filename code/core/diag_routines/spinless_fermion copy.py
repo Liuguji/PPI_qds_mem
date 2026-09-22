@@ -11226,3 +11226,1383 @@ def flow_static_int_ckpt_torch(n, hamiltonian, dl_list, qmax, cutoff,
         }
 
     return output
+
+
+# Independent CPU-resident checkpoint pipeline (experimental).
+
+
+def _init_flow_imb_memory_gpu_state(n, hamiltonian, dl_list, qmax, cutoff,
+                                    t_val, device):
+    """Validate inputs and create the test-pipeline state on ``device``.
+
+    The persistent flow state (Hamiltonian and all initial operators) is created
+    directly on the selected CUDA device.  The Hamiltonian object supplied by
+    the caller is normally backed by NumPy arrays, so a host representation is
+    still needed for validation and for the first CPU checkpoint; no temporary
+    CPU *Torch* Hamiltonian or operator state is used as the source of the GPU
+    flow state.
+
+    ``grid`` remains a NumPy control array because only scalar interval lengths
+    are passed to the ODE solver.  This avoids keeping a second copy of the
+    complete flow-time grid on the GPU.
+    """
+    if int(n) != n or n < 1:
+        raise ValueError('n must be a positive integer')
+    n = int(n)
+    grid = np.asarray(dl_list, dtype=np.float64)
+    if grid.ndim != 1 or not len(grid):
+        raise ValueError('dl_list must be a nonempty one-dimensional grid')
+    grid = grid[:int(qmax)]
+    if not np.isfinite(grid).all() or np.any(np.diff(grid) <= 0):
+        raise ValueError('dl_list must be finite and strictly increasing')
+    if not np.isfinite(cutoff) or cutoff < 0 or not np.isfinite(t_val):
+        raise ValueError('cutoff must be finite and nonnegative; t_val must be finite')
+    if device.type != 'cuda':
+        raise ValueError('the memory pipeline initializer requires a CUDA device')
+
+    # These NumPy views/copies are used only for shape/finite checks, spectral
+    # estimates and the CPU checkpoint store.  The live flow tensors below are
+    # allocated directly on the GPU.
+    h2_host = np.asarray(hamiltonian.H2_spinless, dtype=np.float32)
+    h4_host = np.asarray(hamiltonian.H4_spinless, dtype=np.float32)
+    if h2_host.shape != (n, n) or h4_host.shape != (n, n, n, n):
+        raise ValueError('Hamiltonian shapes do not match n')
+    if not np.isfinite(h2_host).all() or not np.isfinite(h4_host).all():
+        raise ValueError('Hamiltonian contains nonfinite values')
+
+    # Direct device construction: H and the complete operator batch never pass
+    # through a persistent CPU Torch tensor.
+    H2 = torch.tensor(h2_host, dtype=torch.float32, device=device)
+    H4 = torch.tensor(h4_host, dtype=torch.float32, device=device)
+    op2 = torch.zeros((n, n, n), dtype=torch.float32, device=device)
+    site_idx = torch.arange(n, device=device)
+    op2[site_idx, site_idx, site_idx] = 1.0
+    op4 = torch.zeros((n, n, n, n, n), dtype=torch.float32, device=device)
+
+    # CPU checkpoints are a deliberate second representation: they are the
+    # long-lived storage tier, while H2/H4/op2/op4 above are the live GPU state.
+    h2_checkpoint = torch.from_numpy(np.array(h2_host, copy=True))
+    h4_checkpoint = torch.from_numpy(np.array(h4_host, copy=True))
+    spectrum = np.linalg.eigvalsh(h2_host.astype(np.float64, copy=False))
+
+    return {
+        'n': n,
+        'grid': grid,
+        'H2': H2,
+        'H4': H4,
+        'op2': op2,
+        'op4': op4,
+        'h2_checkpoint': h2_checkpoint,
+        'h4_checkpoint': h4_checkpoint,
+        'spectral_span': float(np.ptp(spectrum)),
+    }
+
+
+def flow_imb_memory_pipeline(
+    n,
+    hamiltonian,
+    dl_list=None,
+    qmax=None,
+    cutoff=1e-6,
+    t_val=0.0,
+    method='jit',
+    ckpt_step=None,
+    batch_size=None,
+    gpu_ids='0,1',
+    *,
+    rtol=None,
+    atol=None,
+    prefetch=True,
+    async_checkpoint_d2h=True,
+    diagnostics=False,
+    return_operators=False,
+    solver='dopri5',
+    substeps=32,
+    reverse_max_step=None,
+    replay_max_points=1024,
+    checkpoint_compression='auto',
+    compression_device='auto',
+    compression_eps=1e-8,
+    compression_atol=1e-8,
+    compression_rtol=1e-6,
+    compression_max_rank=64,
+    compression_oversample=8,
+    compression_niter=1,
+    compression_min_savings=0.05,
+    compression_seed=42,
+    compression_queue_size=2,
+    flow_lmax=1000.0,
+    flow_grid_size=10000,
+    flow_lmin=1e-3,
+    h4_cutoff=None,
+    segment_slots=None,
+    max_segment_slots=8,
+    adaptive_scheduling=True,
+    adaptive_window=4,
+    adaptive_memory_fraction=0.80,
+    adaptive_hysteresis=0.10,
+    adaptive_checkpoint=True,
+    checkpoint_memory_fraction=0.25,
+    checkpoint_memory_budget_bytes=None,
+):
+    """Experimental coupled flow with CPU checkpoints; independent of flow_imb.
+
+    Each adjacent pair in dl_list starts a fresh ODE solve. Forward state is
+    (H2, H4, O2_batch, O4_batch), with eta rebuilt at EVERY RHS evaluation.
+    Backward state contains H plus real/imaginary operator parts. Recomputed
+    RIGHT endpoints anchor H at the start of EVERY backward micro-interval.
+
+    gpu_ids selects one GPU, or (recompute GPU, joint-flow GPU). The live
+    Hamiltonian/operator state is initialized directly on the joint-flow GPU.
+    Checkpoints remain in pageable CPU RAM. H2 stays dense; H4 uses dense,
+    flat-index COO, or randomized SVD after an elementwise reconstruction check.
+    auto tries COO then low rank, falling back to dense if size/error checks fail.
+    compression_device selects cpu, gpu (joint-flow GPU), recompute, or auto.
+    auto prefers GPU COO and calibrates low-rank placement once when needed.
+    async_checkpoint_d2h uses a bounded pinned queue; CPU compression uses one
+    bounded background worker. Prefetch transfers encoded payloads and decodes
+    them on the recompute GPU. Compression never modifies the live forward H.
+    batch_size limits the operators in each ODE solve, not all resident operators.
+    Physical-time evolution retains the project's existing truncated dyn_exact
+    formula. method is accepted for call compatibility; contractions use Torch.
+    diagnostics and return_operators are opt-in to avoid validation/output costs.
+    If ``dl_list`` is omitted, a grid containing ``l=0`` followed by a
+    logarithmic grid from ``flow_lmin`` to ``flow_lmax`` is generated.
+    ``flow_grid_size`` is the total number of points, including zero (defaults
+    are 1e-3, 1000, and 10000 respectively).  ``qmax`` is an optional legacy
+    limit on the generated or explicit grid.  The flow stops as soon as H2
+    reaches ``cutoff``; H4 is reported as a diagnostic unless ``h4_cutoff``
+    is supplied, in which case both criteria are required.  The result
+    reports the actual endpoint and whether the configured upper limit was
+    sufficient.  Passing ``dl_list`` preserves the existing explicit-grid
+    behavior.
+    Reverse intervals are subdivided and H is re-anchored at every subdivision.
+    reverse_max_step overrides the automatic spacing based on H2's spectral
+    span. Merely reducing the solver's internal step cannot prevent reverse
+    error amplification. Both dopri5 and fixed-step rk4 are available.
+    replay_max_points bounds each reconstructed segment, including endpoints.
+    segment_slots selects the initial number of in-flight reverse segments;
+    when omitted it starts at two.  With adaptive_scheduling enabled, the
+    number is adjusted at segment boundaries using measured producer/consumer
+    times, up to max_segment_slots and the available-memory bound.  Numerical
+    tolerances and reverse stability limits are never changed by this policy.
+    When ckpt_step is omitted, adaptive_checkpoint uses the replay-point limit
+    and an optional CPU-memory budget to choose a safe checkpoint interval.
+    checkpoint_memory_budget_bytes overrides the detected available-memory
+    estimate; checkpoint_memory_fraction controls the fraction used otherwise.
+    """
+    from ..checkpoint_compression import (
+        CompressionOptions, CheckpointWriter, decode_checkpoint, tensor_bytes,
+    )
+
+    if torch is None or torch_odeint is None:
+        raise ImportError('flow_imb_memory_pipeline requires torch and torchdiffeq')
+    if not torch.cuda.is_available():
+        raise RuntimeError('flow_imb_memory_pipeline requires CUDA')
+    compression_options = CompressionOptions(
+        mode=checkpoint_compression, coo_eps=compression_eps,
+        atol=compression_atol, rtol=compression_rtol, max_rank=compression_max_rank,
+        oversample=compression_oversample, niter=compression_niter,
+        min_savings=compression_min_savings, seed=compression_seed,
+    )
+    raw_ids = gpu_ids.split(',') if isinstance(gpu_ids, str) else gpu_ids
+    ids = tuple(int(i) for i in raw_ids)
+    if len(ids) not in (1, 2) or len(set(ids)) != len(ids):
+        raise ValueError('gpu_ids must contain one or two distinct GPU indices')
+    if any(i < 0 or i >= torch.cuda.device_count() for i in ids):
+        raise ValueError('gpu_ids contains an unavailable GPU')
+    if int(n) != n or n < 1:
+        raise ValueError('n and qmax must be positive integers')
+    n = int(n)
+    if qmax is not None and (int(qmax) != qmax or qmax < 1):
+        raise ValueError('qmax must be a positive integer when provided')
+    generated_grid = dl_list is None
+    if generated_grid:
+        if not np.isfinite(flow_lmin) or flow_lmin <= 0:
+            raise ValueError('flow_lmin must be finite and positive')
+        if not np.isfinite(flow_lmax) or flow_lmax <= flow_lmin:
+            raise ValueError('flow_lmax must be finite and greater than flow_lmin')
+        if int(flow_grid_size) != flow_grid_size or flow_grid_size < 2:
+            raise ValueError('flow_grid_size must be an integer >= 2')
+        requested_grid_size = int(flow_grid_size)
+        # The supplied Hamiltonian is the l=0 state.  Keep zero explicitly and
+        # distribute the remaining points logarithmically over positive flow
+        # time so the initial interval is not silently omitted.
+        positive_grid = np.logspace(np.log10(float(flow_lmin)),
+                                    np.log10(float(flow_lmax)),
+                                    requested_grid_size - 1)
+        grid = np.concatenate((np.array([0.0], dtype=np.float64), positive_grid))
+        if qmax is not None:
+            grid = grid[:int(qmax)]
+    else:
+        grid = np.asarray(dl_list, dtype=np.float64)
+        if grid.ndim != 1 or not len(grid):
+            raise ValueError('dl_list must be a nonempty one-dimensional grid')
+        requested_grid_size = len(grid) if qmax is None else int(qmax)
+        grid = grid[:requested_grid_size]
+    if not len(grid):
+        raise ValueError('the flow grid must contain at least one point')
+    if not np.isfinite(grid).all() or np.any(np.diff(grid) <= 0):
+        raise ValueError('dl_list must be finite and strictly increasing')
+    if not np.isfinite(cutoff) or cutoff < 0 or not np.isfinite(t_val):
+        raise ValueError('cutoff must be finite and nonnegative; t_val must be finite')
+    if h4_cutoff is not None and (not np.isfinite(h4_cutoff) or h4_cutoff < 0):
+        raise ValueError('h4_cutoff must be finite and nonnegative when provided')
+    # qmax is an optional legacy limit.  After slicing, the effective value is
+    # always the number of usable grid points and can safely be passed to the
+    # GPU initializer.
+    qmax = len(grid)
+    flow_grid_size_used = len(grid)
+    flow_lmax_requested = float(flow_lmax) if generated_grid else float(grid[-1])
+    flow_lmax_used = float(grid[-1])
+    stop_on_h4 = h4_cutoff is not None
+    batch_size = n if batch_size is None else int(batch_size)
+    ckpt_step_requested = ckpt_step
+    ckpt_step = max(1, min(40, int(np.sqrt(len(grid))))) if ckpt_step is None else int(ckpt_step)
+    if batch_size < 1 or ckpt_step < 1:
+        raise ValueError('batch_size and ckpt_step must be positive')
+    solver = str(solver).lower()
+    if solver not in ('rk4', 'dopri5'):
+        raise ValueError("solver must be 'rk4' or 'dopri5'")
+    substeps = int(substeps)
+    if substeps < 1:
+        raise ValueError('substeps must be a positive integer')
+    if int(replay_max_points) != replay_max_points or replay_max_points < 2:
+        raise ValueError('replay_max_points must be an integer >= 2')
+    replay_max_points = int(replay_max_points)
+    batch_size = min(batch_size, n)
+    rtol = float(os.environ.get('PYFLOW_ODE_RTOL', '1e-6') if rtol is None else rtol)
+    atol = float(os.environ.get('PYFLOW_ODE_ATOL', '1e-6') if atol is None else atol)
+    if not (np.isfinite(rtol) and np.isfinite(atol) and rtol > 0 and atol > 0):
+        raise ValueError('rtol and atol must be finite and positive')
+    if reverse_max_step is not None and (not np.isfinite(reverse_max_step) or reverse_max_step <= 0):
+        raise ValueError('reverse_max_step must be finite and positive')
+    initial_segment_slots = 2 if segment_slots is None else int(segment_slots)
+    max_segment_slots = int(max_segment_slots)
+    adaptive_window = int(adaptive_window)
+    if initial_segment_slots < 1 or max_segment_slots < 1:
+        raise ValueError('segment_slots and max_segment_slots must be positive')
+    if initial_segment_slots > max_segment_slots:
+        raise ValueError('segment_slots cannot exceed max_segment_slots')
+    if adaptive_window < 2:
+        raise ValueError('adaptive_window must be at least 2')
+    if not (np.isfinite(adaptive_memory_fraction) and 0 < adaptive_memory_fraction <= 1):
+        raise ValueError('adaptive_memory_fraction must be in (0, 1]')
+    if not (np.isfinite(adaptive_hysteresis) and 0 <= adaptive_hysteresis < 1):
+        raise ValueError('adaptive_hysteresis must be in [0, 1)')
+    if not isinstance(adaptive_checkpoint, (bool, np.bool_)):
+        raise ValueError('adaptive_checkpoint must be boolean')
+    if not (np.isfinite(checkpoint_memory_fraction) and 0 < checkpoint_memory_fraction <= 1):
+        raise ValueError('checkpoint_memory_fraction must be in (0, 1]')
+    if checkpoint_memory_budget_bytes is not None:
+        if (int(checkpoint_memory_budget_bytes) != checkpoint_memory_budget_bytes or
+                checkpoint_memory_budget_bytes < 1):
+            raise ValueError('checkpoint_memory_budget_bytes must be a positive integer')
+        checkpoint_memory_budget_bytes = int(checkpoint_memory_budget_bytes)
+
+    device_h = torch.device(f'cuda:{ids[0]}')
+    device_n = torch.device(f'cuda:{ids[-1]}')
+    devices = tuple(dict.fromkeys((device_h, device_n)))
+    for dev in devices:
+        torch.cuda.synchronize(dev)
+    started = time.perf_counter()
+    nfe = dict(forward_joint=0, recompute_h=0, backward_joint=0)
+    solves = dict(forward_joint=0, recompute_h=0, backward_joint=0)
+    ex_h, no_h = _ex_helper_torch(n, device_h), _no_helper_torch(n, device_h)
+    ex_n, no_n = ex_h.to(device_n), no_h.to(device_n)
+
+    # Initialize the live Hamiltonian/operator state directly on the selected
+    # GPU.  Only the deliberate CPU checkpoint representation is created on the
+    # host; no CPU Torch state is used as an intermediate flow state.
+    init_state = _init_flow_imb_memory_gpu_state(
+        n, hamiltonian, grid, len(grid), cutoff, t_val, device_n)
+    grid = init_state['grid']
+    H2, H4 = init_state['H2'], init_state['H4']
+    op2, op4 = init_state['op2'], init_state['op4']
+    h2_checkpoint = init_state['h2_checkpoint']
+    h4_checkpoint = init_state['h4_checkpoint']
+    spectral_span = init_state['spectral_span']
+    # Near the diagonal, quartic flow modes can decay at rates up to
+    # (2 * spectral_span(H2))**2. Limit their estimated inverse amplification
+    # to exp(1) between H anchors; the measured inverse defect is checked below.
+    if reverse_max_step is None:
+        reverse_max_step = 1.0 / max(4.0 * spectral_span**2, 1e-12)
+    reverse_max_step = float(reverse_max_step)
+
+    # Choose a safe automatic checkpoint interval before the forward solve.
+    # The choice uses hard replay/memory bounds only; measured reverse timings
+    # are collected later and reported for the next invocation.  This avoids
+    # changing the checkpoint index space after a reverse segment has started.
+    dense_checkpoint_bytes = (n**2 + n**4) * 4
+    plan_intervals = [max(1, int(np.ceil((grid[k + 1] - grid[k]) /
+                                         reverse_max_step)))
+                      for k in range(len(grid) - 1)]
+    replay_safe_step = max(1, len(plan_intervals))
+    if plan_intervals:
+        # Check candidate checkpoint widths at the actual schedule boundaries
+        # (0, m, 2m, ...), including the shortened final segment.  Checking
+        # every possible start would be unnecessarily conservative because a
+        # non-boundary point is never used as a checkpoint by this schedule.
+        replay_safe_step = 1
+        for candidate in range(1, len(plan_intervals) + 1):
+            feasible = True
+            for start in range(0, len(plan_intervals), candidate):
+                points = 1 + sum(plan_intervals[start:start + candidate])
+                if points > replay_max_points:
+                    feasible = False
+                    break
+            if feasible:
+                replay_safe_step = candidate
+    memory_budget_requested = checkpoint_memory_budget_bytes
+    memory_budget_detected = False
+    if memory_budget_requested is None:
+        try:
+            import psutil
+            memory_budget_requested = int(
+                psutil.virtual_memory().available * float(checkpoint_memory_fraction))
+            memory_budget_detected = True
+        except Exception:
+            memory_budget_requested = None
+    checkpoint_plan = {
+        'adaptive': bool(adaptive_checkpoint and ckpt_step_requested is None),
+        'requested_step': None if ckpt_step_requested is None else int(ckpt_step_requested),
+        'initial_step': int(ckpt_step),
+        'replay_safe_step': int(replay_safe_step),
+        'memory_budget_bytes': None if memory_budget_requested is None else int(memory_budget_requested),
+        'memory_budget_detected': bool(memory_budget_detected),
+        'memory_budget_satisfied': None,
+        'reason': 'manual',
+    }
+    if adaptive_checkpoint and ckpt_step_requested is None:
+        ckpt_step = min(int(ckpt_step), int(replay_safe_step))
+        checkpoint_plan['reason'] = 'replay_limit'
+        if memory_budget_requested is not None and dense_checkpoint_bytes:
+            max_checkpoints = max(2, int(memory_budget_requested // dense_checkpoint_bytes))
+            required_checkpoints = int(np.ceil(max(0, len(grid) - 1) / max(1, ckpt_step))) + 1
+            if required_checkpoints > max_checkpoints:
+                memory_step = int(np.ceil(max(1, len(grid) - 1) /
+                                          max(1, max_checkpoints - 1)))
+                if memory_step <= replay_safe_step:
+                    ckpt_step = max(ckpt_step, memory_step)
+                    checkpoint_plan['reason'] = 'memory_and_replay_limits'
+                else:
+                    ckpt_step = int(replay_safe_step)
+                    checkpoint_plan['reason'] = 'replay_limit_over_memory_budget'
+            final_checkpoint_count = int(np.ceil(max(0, len(grid) - 1) /
+                                                 max(1, ckpt_step))) + 1
+            checkpoint_plan['memory_budget_satisfied'] = (
+                final_checkpoint_count * dense_checkpoint_bytes <= memory_budget_requested)
+        else:
+            checkpoint_plan['memory_budget_satisfied'] = None
+    elif memory_budget_requested is not None:
+        estimated_count = int(np.ceil(max(0, len(grid) - 1) / max(1, ckpt_step))) + 1
+        checkpoint_plan['memory_budget_satisfied'] = (
+            estimated_count * dense_checkpoint_bytes <= memory_budget_requested)
+    checkpoint_plan['selected_step'] = int(ckpt_step)
+
+    def _operator_rhs(eta2, eta4, o2, o4):
+        d2 = torch.matmul(eta2, o2) - torch.matmul(o2, eta2)
+        d4 = torch.einsum('abcd,sdf->sabcf', eta4, o2)
+        d4 -= torch.einsum('abcd,sec->sabed', eta4, o2)
+        d4 += torch.einsum('abcd,sbf->safcd', eta4, o2)
+        d4 -= torch.einsum('abcd,sea->sebcd', eta4, o2)
+        d4 -= torch.einsum('sabcd,df->sabcf', o4, eta2)
+        d4 += torch.einsum('sabcd,ec->sabed', o4, eta2)
+        d4 -= torch.einsum('sabcd,bf->safcd', o4, eta2)
+        d4 += torch.einsum('sabcd,ea->sebcd', o4, eta2)
+        return d2, d4 * no_n.reshape(1, n, n, n, n)
+
+    def _h_rhs(h2, h4, ex, no):
+        eta2, eta4 = _build_eta_torch(h2, h4, ex, no)
+        dh2 = _con22_torch(eta2, h2)
+        dh4 = _con42_torch(eta4, h2, no) + _con24_torch(eta2, h4, no)
+        return eta2, eta4, dh2, dh4
+
+    def _forward_rhs(t, state):
+        nfe['forward_joint'] += 1
+        h2, h4, o2, o4 = state
+        eta2, eta4, dh2, dh4 = _h_rhs(h2, h4, ex_n, no_n)
+        return (dh2, dh4, *_operator_rhs(eta2, eta4, o2, o4))
+
+    def _backward_rhs(s, state):
+        nfe['backward_joint'] += 1
+        h2, h4, o2r, o4r, o2i, o4i = state
+        eta2, eta4, dh2, dh4 = _h_rhs(h2, h4, ex_n, no_n)
+        # s = l_right - l increases; both H and O derivatives change sign.
+        dr = _operator_rhs(eta2, eta4, o2r, o4r)
+        di = _operator_rhs(eta2, eta4, o2i, o4i)
+        return tuple(-v for v in (dh2, dh4, *dr, *di))
+
+    stop = threading.Event()
+
+    def _recompute_rhs(t, state):
+        if stop.is_set():
+            raise RuntimeError('Hamiltonian recomputation cancelled')
+        nfe['recompute_h'] += 1
+        return _h_rhs(*state, ex_h, no_h)[2:]
+
+    def _solve(rhs, state, delta, counter):
+        solves[counter] += 1
+        # Autonomous equations: local time avoids loss of precision at large l.
+        times = torch.tensor([0.0, delta], dtype=torch.float64, device=state[0].device)
+        if solver == 'rk4':
+            options = {'step_size': abs(delta) / substeps}
+        else:
+            options = {'max_num_steps': 10000, 'step_t': times[1:]}
+        with torch.no_grad():
+            solution = torch_odeint(rhs, state, times, rtol=rtol, atol=atol,
+                                   method=solver, options=options)
+        # Clone the endpoint so the two-time-point solver output is not retained.
+        return tuple(v[-1].detach().clone() for v in solution)
+
+    def _offdiag(h2, h4):
+        values = (float((h2 - torch.diag(torch.diag(h2))).abs().max()),
+                  float((h4.reshape(-1) * (1 - ex_n)).abs().max()))
+        if not np.isfinite(values).all():
+            raise RuntimeError('Nonfinite forward Hamiltonian; refine the grid or solver settings')
+        return values
+
+    async_checkpoint_d2h = bool(async_checkpoint_d2h)
+    with CheckpointWriter(
+        compression_options, device_n, device_h, placement=compression_device,
+        asynchronous=async_checkpoint_d2h, queue_size=compression_queue_size,
+    ) as checkpoint_writer:
+        checkpoint_writer.add_initial(h2_checkpoint, h4_checkpoint)
+        del h2_checkpoint, h4_checkpoint, init_state
+        # Joint forward flow: all minibatches start with the SAME H(l_k). Only after
+        # they finish is H advanced to l_{k+1}; the first batch defines checkpoints.
+        print(f'[memory joint] forward={device_n}, recompute={device_h}, batch={batch_size}')
+        fwd_started = time.perf_counter()
+        off2, off4 = _offdiag(H2, H4)
+        final_step = 0
+        for k in range(len(grid) - 1):
+            # Match branch-0's stopping convention: the flow grid terminates when
+            # the quadratic Hamiltonian is diagonal.  H4 is diagnostic by
+            # default; supplying h4_cutoff opts into a joint H2/H4 criterion.
+            h2_ok = off2 <= cutoff
+            h4_ok = h4_cutoff is None or off4 <= h4_cutoff
+            if h2_ok and h4_ok:
+                break
+            next_h = None
+            for lo in range(0, n, batch_size):
+                hi = min(lo + batch_size, n)
+                result = _solve(_forward_rhs, (H2, H4, op2[lo:hi], op4[lo:hi]),
+                                float(grid[k + 1] - grid[k]), 'forward_joint')
+                if next_h is None:
+                    next_h = result[:2]
+                op2[lo:hi], op4[lo:hi] = result[2:]
+            H2, H4 = next_h
+            del result, next_h
+            final_step = k + 1
+            if final_step % ckpt_step == 0:
+                checkpoint_writer.add(final_step, H2, H4)
+            off2, off4 = _offdiag(H2, H4)
+        if final_step and final_step % ckpt_step:
+            checkpoint_writer.add(final_step, H2, H4)
+        checkpoints = checkpoint_writer.finish()
+        torch.cuda.synchronize(device_n)
+        forward_s = time.perf_counter() - fwd_started
+        h2_converged = bool(off2 <= cutoff)
+        # Without an explicit H4 threshold there is no H4 convergence claim;
+        # H4_offdiag_max remains available for the caller's own criterion.
+        h4_converged = None if h4_cutoff is None else bool(off4 <= h4_cutoff)
+        converged = h2_converged and (h4_converged is not False)
+        reached_grid_end = final_step >= len(grid) - 1
+        if converged:
+            flow_termination_reason = 'h2_h4_cutoff' if stop_on_h4 else 'h2_cutoff'
+        elif reached_grid_end:
+            flow_termination_reason = 'flow_lmax_insufficient'
+        else:
+            flow_termination_reason = 'flow_grid_exhausted'
+        print(f'[memory joint] steps={final_step}, H2_offdiag={off2:.3e}, '
+              f'H4_offdiag={off4:.3e}, converged={converged}, '
+              f'reason={flow_termination_reason}')
+    checkpoint_d2h_bytes = checkpoint_writer.d2h_bytes
+    checkpoint_d2h_events = checkpoint_writer.events
+    checkpoint_staging_bytes = checkpoint_writer.pinned_peak_bytes
+    forward_ops = (op2.cpu().numpy(), op4.cpu().numpy()) if return_operators else None
+
+    # Preserve the established physical-time approximation. The backward ODE
+    # uses real tensors for both parts; it never discards the imaginary state.
+    evo_started = time.perf_counter()
+    op2i, op4i = torch.zeros_like(op2), torch.zeros_like(op4)
+    if float(t_val) != 0.0:
+        for site in range(n):
+            e2, e4 = _time_evolve_n2_n4_torch(op2[site], op4[site], H2, H4, float(t_val), n)
+            op2[site], op4[site] = e2.real, e4.real
+            op2i[site], op4i[site] = e2.imag, e4.imag
+            del e2, e4
+    torch.cuda.synchronize(device_n)
+    time_evo_s = time.perf_counter() - evo_started
+
+    # A worker recomputes on device_h while the main thread integrates on
+    # device_n.  The active in-flight limit starts conservatively and can be
+    # changed at segment boundaries by the runtime controller below.
+    # The telemetry collected in this section is observational in the current
+    # implementation.  It is intentionally independent of the scheduling
+    # choices so the next adaptive controller can be calibrated without
+    # changing numerical results.
+    telemetry_lock = threading.Lock()
+    telemetry = {
+        'producer_records': [], 'consumer_records': [],
+        'queue_full_puts': 0, 'queue_empty_gets': 0,
+        'producer_credit_waits': 0, 'producer_credit_wait_s': 0.0,
+        'consumer_queue_wait_s': 0.0,
+        'slot_event_waits': 0, 'slot_event_wait_s': 0.0,
+        'producer_done': 0, 'consumer_done': 0,
+    }
+    telemetry_record_limit = 4096
+
+    def _telemetry_record(kind, record):
+        with telemetry_lock:
+            records = telemetry[f'{kind}_records']
+            if len(records) < telemetry_record_limit:
+                records.append(record)
+            telemetry[f'{kind}_done'] += 1
+
+    segments = list(range(len(checkpoints) - 2, -1, -1))
+    replay_counts = [max(1, int(np.ceil((grid[k + 1] - grid[k]) / reverse_max_step)))
+                     for k in range(final_step)]
+    max_segment_points = max((1 + sum(replay_counts[checkpoints[i].step:checkpoints[i + 1].step])
+                              for i in segments), default=0)
+    if max_segment_points > replay_max_points:
+        raise ValueError(
+            f'Reconstructed segment needs {max_segment_points} points, exceeding '
+            f'replay_max_points={replay_max_points}. Reduce ckpt_step or refine dl_list; '
+            'increase replay_max_points only if GPU memory allows.')
+    per_h = (n**2 + n**4) * 4
+    max_checkpoint_bytes = max((c.nbytes for c in checkpoints), default=per_h)
+    # A conservative per-slot estimate includes one encoded host payload, one
+    # encoded device payload, and the source/destination replay trajectories.
+    # It is used only to cap the scheduler; actual allocations are measured in
+    # staging_peak and peak_allocated_bytes later.
+    estimated_slot_bytes = max(1, 2 * max_checkpoint_bytes
+                                  + 2 * max_segment_points * per_h)
+    try:
+        with torch.cuda.device(device_h):
+            free_h, _ = torch.cuda.mem_get_info(device_h)
+        with torch.cuda.device(device_n):
+            free_n, _ = torch.cuda.mem_get_info(device_n)
+        memory_budget = int(min(free_h, free_n) * adaptive_memory_fraction)
+        memory_slot_limit = max(1, memory_budget // estimated_slot_bytes)
+    except Exception:
+        memory_budget = 0
+        memory_slot_limit = max_segment_slots
+    effective_max_slots = max(1, min(max_segment_slots, int(memory_slot_limit)))
+    initial_segment_slots = min(initial_segment_slots, effective_max_slots)
+    slot_state = {
+        'active': int(initial_segment_slots),
+        'initial': int(initial_segment_slots),
+        'maximum': int(effective_max_slots),
+        'memory_budget_bytes': int(memory_budget),
+        'estimated_slot_bytes': int(estimated_slot_bytes),
+        'changes': [],
+    }
+    work_queue = queue.Queue(maxsize=max(1, initial_segment_slots - 1))
+    inflight_condition = threading.Condition()
+    inflight_count = 0
+
+    def _acquire_segment_slot():
+        nonlocal inflight_count
+        wait_started = time.perf_counter()
+        with inflight_condition:
+            while inflight_count >= slot_state['active'] and not stop.is_set():
+                inflight_condition.wait(timeout=0.1)
+            if stop.is_set():
+                return False, time.perf_counter() - wait_started
+            inflight_count += 1
+        return True, time.perf_counter() - wait_started
+
+    def _release_segment_slot():
+        nonlocal inflight_count
+        with inflight_condition:
+            inflight_count = max(0, inflight_count - 1)
+            inflight_condition.notify_all()
+
+    def _set_active_slots(new_value, reason, measured):
+        new_value = max(1, min(slot_state['maximum'], int(new_value)))
+        old_value = slot_state['active']
+        if new_value == old_value:
+            return False
+        with inflight_condition:
+            slot_state['active'] = new_value
+            inflight_condition.notify_all()
+        # Queue capacity is changed under Queue's condition.  Existing items
+        # are never discarded; a smaller capacity simply makes future puts
+        # wait until the consumer drains enough entries.
+        with work_queue.not_full:
+            work_queue.maxsize = max(1, new_value - 1)
+            work_queue.not_full.notify_all()
+        slot_state['changes'].append({
+            'old': int(old_value), 'new': int(new_value),
+            'reason': str(reason), 'measured': dict(measured),
+            'segment_consumed': int(telemetry['consumer_done']),
+        })
+        return True
+
+    def _maybe_adjust_slots():
+        if not adaptive_scheduling or not prefetch:
+            return
+        records = telemetry['consumer_records']
+        if len(records) < adaptive_window or len(records) % adaptive_window:
+            return
+        recent = records[-adaptive_window:]
+        producer_times = np.asarray([r['producer_wall_s'] for r in recent], dtype=np.float64)
+        consumer_times = np.asarray([r['consumer_wall_s'] for r in recent], dtype=np.float64)
+        producer_mean = float(producer_times.mean())
+        consumer_mean = float(consumer_times.mean())
+        measured = dict(producer_mean_s=producer_mean, consumer_mean_s=consumer_mean,
+                        producer_p95_s=float(np.percentile(producer_times, 95)),
+                        consumer_p95_s=float(np.percentile(consumer_times, 95)))
+        current = slot_state['active']
+        if producer_mean < consumer_mean * (1.0 - adaptive_hysteresis):
+            _set_active_slots(current + 1, 'producer_faster', measured)
+        elif consumer_mean < producer_mean * (1.0 - adaptive_hysteresis):
+            _set_active_slots(current - 1, 'consumer_faster', measured)
+    transfer_stats = dict(h2d_bytes=0, d2d_bytes=0, d2h_bytes=checkpoint_d2h_bytes)
+    h2d_events, recompute_events, d2d_events = [], [], []
+    stream_h = torch.cuda.Stream(device=device_h)
+    copy_h = torch.cuda.Stream(device=device_h)
+    copy_n = torch.cuda.Stream(device=device_n)
+    stream_h.wait_stream(torch.cuda.current_stream(device_h))
+    copy_h.wait_stream(torch.cuda.current_stream(device_h))
+    copy_n.wait_stream(torch.cuda.current_stream(device_n))
+    stages = []
+    staging_peak = dict(host=0, gpu=0)
+    if prefetch and segments:
+        stages = [dict(host=None, gpu=None, ready=None, consumed=None, index=None)
+                  for _ in range(effective_max_slots)]
+
+    def _stage(pos):
+        slot = stages[pos % effective_max_slots]
+        if slot['index'] == pos:
+            return slot
+        for event in (slot['ready'], slot['consumed']):
+            if event is not None:
+                wait_started = time.perf_counter()
+                event.synchronize()
+                wait_elapsed = time.perf_counter() - wait_started
+                with telemetry_lock:
+                    telemetry['slot_event_wait_s'] += wait_elapsed
+                    if wait_elapsed > 1e-7:
+                        telemetry['slot_event_waits'] += 1
+        # Formats and ranks may differ by checkpoint. Only these two slots
+        # own pinned / device payloads; the checkpoint collection stays on CPU.
+        slot.update(host=None, gpu=None)
+        checkpoint = checkpoints[segments[pos]]
+        host = checkpoint.with_tensors(
+            torch.empty(t.shape, dtype=t.dtype, device='cpu', pin_memory=True)
+            for t in checkpoint.tensors)
+        for dst, src in zip(host.tensors, checkpoint.tensors):
+            dst.copy_(src)
+        with torch.cuda.stream(copy_h):
+            begin, ready = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            begin.record(copy_h)
+            gpu = checkpoint.with_tensors(t.to(device_h, non_blocking=True) for t in host.tensors)
+            ready.record(copy_h)
+        slot.update(host=host, gpu=gpu, ready=ready, consumed=None, index=pos)
+        staging_peak['host'] = max(staging_peak['host'], sum(
+            st['host'].nbytes for st in stages if st['host'] is not None))
+        staging_peak['gpu'] = max(staging_peak['gpu'], sum(
+            st['gpu'].nbytes for st in stages if st['gpu'] is not None))
+        h2d_events.append((begin, ready))
+        transfer_stats['h2d_bytes'] += checkpoint.nbytes
+        return slot
+
+    def _publish(item):
+        while not stop.is_set():
+            try:
+                work_queue.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                with telemetry_lock:
+                    telemetry['queue_full_puts'] += 1
+        return False
+
+    def _producer():
+        try:
+            with torch.cuda.device(device_h), torch.no_grad():
+                for pos, checkpoint_idx in enumerate(segments):
+                    acquired, credit_elapsed = _acquire_segment_slot()
+                    if not acquired:
+                        return
+                    if credit_elapsed > 1e-5:
+                        with telemetry_lock:
+                            telemetry['producer_credit_waits'] += 1
+                            telemetry['producer_credit_wait_s'] += credit_elapsed
+                    producer_started = time.perf_counter()
+                    start = checkpoints[checkpoint_idx].step
+                    end = checkpoints[checkpoint_idx + 1].step
+                    recompute_started = time.perf_counter()
+                    with torch.cuda.stream(stream_h):
+                        if prefetch:
+                            slot = _stage(pos)
+                            stream_h.wait_event(slot['ready'])
+                            h2, h4 = decode_checkpoint(slot['gpu'])
+                            if pos + 1 < len(segments) and slot_state['active'] > 1:
+                                _stage(pos + 1)  # Reverse-order checkpoint prefetch.
+                        else:
+                            begin, ready = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                            begin.record(stream_h)
+                            checkpoint = checkpoints[checkpoint_idx]
+                            encoded = checkpoint.with_tensors(t.to(device_h) for t in checkpoint.tensors)
+                            ready.record(stream_h)
+                            h2d_events.append((begin, ready))
+                            transfer_stats['h2d_bytes'] += checkpoint.nbytes
+                            h2, h4 = decode_checkpoint(encoded)
+                            del encoded
+                        begin = torch.cuda.Event(enable_timing=True)
+                        done = torch.cuda.Event(enable_timing=True)
+                        begin.record(stream_h)
+                        history2, history4 = [h2.clone()], [h4.clone()]
+                        replay_times = [float(grid[start])]
+                        for k in range(start, end):
+                            count = replay_counts[k]
+                            local_times = np.linspace(grid[k], grid[k + 1], count + 1)
+                            for left, right in zip(local_times[:-1], local_times[1:]):
+                                h2, h4 = _solve(_recompute_rhs, (h2, h4),
+                                               float(right - left), 'recompute_h')
+                                history2.append(h2)
+                                history4.append(h4)
+                                replay_times.append(float(right))
+                        segment_h = (torch.stack(history2), torch.stack(history4))
+                        del history2, history4, h2, h4
+                        done.record(stream_h)
+                        recompute_events.append((begin, done))
+                        if prefetch:
+                            slot['consumed'] = done
+                    # Complete source work before cross-device DMA. This waits in
+                    # the producer only; current segment ODEs continue on device_n.
+                    done.synchronize()
+                    recompute_elapsed = time.perf_counter() - recompute_started
+                    d2d_started = time.perf_counter()
+                    if device_h != device_n:
+                        with torch.cuda.stream(copy_n):
+                            begin_copy = torch.cuda.Event(enable_timing=True)
+                            ready_n = torch.cuda.Event(enable_timing=True)
+                            begin_copy.record(copy_n)
+                            segment_n = tuple(v.to(device_n, non_blocking=True) for v in segment_h)
+                            ready_n.record(copy_n)
+                        d2d_events.append((begin_copy, ready_n))
+                        transfer_stats['d2d_bytes'] += len(replay_times) * per_h
+                    else:
+                        segment_n, ready_n = segment_h, done
+                    producer_elapsed = time.perf_counter() - producer_started
+                    producer_record = {
+                        'index': int(pos), 'start_step': int(start), 'end_step': int(end),
+                        'points': int(len(replay_times)),
+                        'producer_wall_s': float(producer_elapsed),
+                        'recompute_wall_s': float(recompute_elapsed),
+                        'd2d_submit_wall_s': float(time.perf_counter() - d2d_started),
+                        'checkpoint_bytes': int(checkpoints[checkpoint_idx].nbytes),
+                    }
+                    _telemetry_record('producer', producer_record)
+                    if not _publish(('segment', (
+                            start, end, replay_times, segment_n, segment_h, ready_n,
+                            producer_record))):
+                        return
+                    del segment_n, segment_h
+                _publish(('done', None))
+        except Exception as exc:
+            _publish(('error', exc))
+        finally:
+            # In particular, never release pinned buffers with outstanding DMA.
+            for stream in (stream_h, copy_h, copy_n):
+                stream.synchronize()
+
+    reverse_started = time.perf_counter()
+    worker = threading.Thread(target=_producer, name='memory-flow-recompute', daemon=True)
+    worker.start()
+    wait_s, reverse_ode_s = 0.0, 0.0
+    h_error = torch.zeros((), device=device_n)
+    h_scaled_error = torch.zeros((), device=device_n)
+    recompute_error = torch.zeros((), device=device_n)
+    try:
+        while True:
+            wait_started = time.perf_counter()
+            queue_empty_before = work_queue.empty()
+            kind, packet = work_queue.get()
+            queue_wait = time.perf_counter() - wait_started
+            wait_s += queue_wait
+            if queue_empty_before:
+                with telemetry_lock:
+                    telemetry['queue_empty_gets'] += 1
+                    telemetry['consumer_queue_wait_s'] += queue_wait
+            if kind == 'error':
+                raise RuntimeError('Hamiltonian recomputation worker failed') from packet
+            if kind == 'done':
+                break
+            start, end, replay_times, segment_n, segment_h, ready_n, producer_record = packet
+            torch.cuda.current_stream(device_n).wait_event(ready_n)
+            for tensor in segment_n:
+                tensor.record_stream(torch.cuda.current_stream(device_n))
+            del tensor
+            ode_started = time.perf_counter()
+            if diagnostics:
+                endpoint = next(c for c in checkpoints if c.step == end)
+                encoded = endpoint.with_tensors(t.to(device_n) for t in endpoint.tensors)
+                transfer_stats['diagnostic_h2d_bytes'] = (
+                    transfer_stats.get('diagnostic_h2d_bytes', 0) + endpoint.nbytes)
+                expected_h = decode_checkpoint(encoded)
+                for history, expected in zip(segment_n, expected_h):
+                    recompute_error = torch.maximum(recompute_error, (history[-1] - expected).abs().max())
+                del history, expected, expected_h, encoded
+            for local in range(len(replay_times) - 2, -1, -1):
+                # H(l_{k+1}) is the anchor for an inverse step, NOT H(l_k).
+                right2, right4 = segment_n[0][local + 1], segment_n[1][local + 1]
+                for lo in range(0, n, batch_size):
+                    hi = min(lo + batch_size, n)
+                    result = _solve(_backward_rhs,
+                                    (right2, right4, op2[lo:hi], op4[lo:hi], op2i[lo:hi], op4i[lo:hi]),
+                                    replay_times[local + 1] - replay_times[local], 'backward_joint')
+                    defects = []
+                    for actual, history in zip(result[:2], segment_n):
+                        difference = (actual - history[local]).abs()
+                        scale = atol + rtol * torch.maximum(history[local].abs(), history[local + 1].abs())
+                        defects.append((difference / scale).max())
+                        h_error = torch.maximum(h_error, difference.max())
+                    defect = torch.stack(defects).max()
+                    h_scaled_error = torch.maximum(h_scaled_error, defect)
+                    if not bool(torch.isfinite(defect)) or float(defect) > 100.0:
+                        raise RuntimeError(
+                            f'Unstable backward Hamiltonian on [{replay_times[local]}, '
+                            f'{replay_times[local + 1]}]: scaled endpoint error={float(defect):.3g}. '
+                            'Reduce reverse_max_step or tighten rtol/atol.')
+                    if not all(bool(torch.isfinite(value).all()) for value in result[2:]):
+                        raise RuntimeError('Nonfinite backward operator state')
+                    # Keep only the operator endpoint.  The integrated H
+                    # endpoint is a round-trip diagnostic; the next reverse
+                    # micro-step is re-anchored from segment_n again.
+                    op2[lo:hi], op4[lo:hi], op2i[lo:hi], op4i[lo:hi] = result[2:]
+                    del actual, history, difference, scale, defects
+                    del result
+            torch.cuda.current_stream(device_n).synchronize()
+            consumer_elapsed = time.perf_counter() - ode_started
+            reverse_ode_s += consumer_elapsed
+            _telemetry_record('consumer', {
+                **producer_record,
+                'consumer_wall_s': float(consumer_elapsed),
+                'queue_wait_s': float(queue_wait),
+            })
+            del packet, segment_n, segment_h, right2, right4
+            # Release memory before allowing the producer to build another segment.
+            _release_segment_slot()
+            _maybe_adjust_slots()
+    finally:
+        stop.set()
+        worker.join()
+    backward_s = time.perf_counter() - reverse_started
+
+    # CDW expectation values and imbalance, on GPU until the final output copy.
+    idx = torch.arange(n, device=device_n)
+    occupation = (idx % 2 == 0).to(op2.dtype)
+    pairs = occupation[:, None] * occupation[None, :]
+    pairs.fill_diagonal_(0)
+    density2 = torch.diagonal(op2, dim1=-2, dim2=-1) @ occupation
+    density4 = (op4[:, idx[:, None], idx[:, None], idx[None, :], idx[None, :]]
+                - op4[:, idx[:, None], idx[None, :], idx[None, :], idx[:, None]])
+    density = density2 + (density4 * pairs).sum(dim=(-2, -1))
+    imbalance = float(2.0 * ((1 - 2 * (idx % 2)) * density).sum() / n)
+    hfint = (H4[idx[:, None], idx[:, None], idx[None, :], idx[None, :]]
+             - H4[idx[:, None], idx[None, :], idx[None, :], idx[:, None]])
+    hf_cpu = hfint.cpu().numpy()
+    lbits = np.array([np.median(np.log10(np.maximum(
+        np.abs((np.diag(hf_cpu, q) + np.diag(hf_cpu, -q)) / 2), 1e-30)))
+        for q in range(1, n)], dtype=np.float64)
+
+    def _event_seconds(events):
+        return sum(begin.elapsed_time(end) for begin, end in events) / 1000.0
+
+    def _metric_summary(records, key):
+        values = np.asarray([record[key] for record in records if key in record], dtype=np.float64)
+        if not len(values):
+            return dict(count=0, mean_s=0.0, p50_s=0.0, p95_s=0.0, max_s=0.0)
+        return dict(count=int(len(values)), mean_s=float(values.mean()),
+                    p50_s=float(np.percentile(values, 50)),
+                    p95_s=float(np.percentile(values, 95)), max_s=float(values.max()))
+
+    producer_records = telemetry['producer_records']
+    consumer_records = telemetry['consumer_records']
+    with work_queue.mutex:
+        queue_maxsize_final = int(work_queue.maxsize)
+    telemetry_report = {
+        'queue_maxsize_initial': int(max(1, slot_state['initial'] - 1)),
+        'queue_maxsize_final': queue_maxsize_final,
+        'segment_slots_initial': int(slot_state['initial']),
+        'segment_slots_final': int(slot_state['active']),
+        'segment_slots_max': int(slot_state['maximum']),
+        'segment_slots_adaptive': bool(adaptive_scheduling and prefetch),
+        'segment_slot_changes': list(slot_state['changes']),
+        'estimated_slot_bytes': int(slot_state['estimated_slot_bytes']),
+        'slot_memory_budget_bytes': int(slot_state['memory_budget_bytes']),
+        'segment_count': int(len(segments)),
+        'producer_completed': int(telemetry['producer_done']),
+        'consumer_completed': int(telemetry['consumer_done']),
+        'recorded_segment_limit': telemetry_record_limit,
+        'producer': {
+            'wall': _metric_summary(producer_records, 'producer_wall_s'),
+            'recompute': _metric_summary(producer_records, 'recompute_wall_s'),
+            'd2d_submit': _metric_summary(producer_records, 'd2d_submit_wall_s'),
+        },
+        'consumer': _metric_summary(consumer_records, 'consumer_wall_s'),
+        'queue_full_puts': int(telemetry['queue_full_puts']),
+        'queue_empty_gets': int(telemetry['queue_empty_gets']),
+        'producer_credit_waits': int(telemetry['producer_credit_waits']),
+        'producer_credit_wait_s': float(telemetry['producer_credit_wait_s']),
+        'consumer_queue_wait_s': float(telemetry['consumer_queue_wait_s']),
+        'slot_event_waits': int(telemetry['slot_event_waits']),
+        'slot_event_wait_s': float(telemetry['slot_event_wait_s']),
+    }
+
+    output = {
+        'H0_diag': H2.cpu().numpy(), 'Hint': H4.cpu().numpy(),
+        'LIOM Interactions': lbits, 'Imbalance': imbalance,
+        'Density': density.cpu().numpy(), 'steps_evolved': final_step,
+        'dl_list': grid[:final_step + 1].copy(), 'ckpt_step': ckpt_step,
+        'ckpt_step_requested': ckpt_step_requested,
+        'adaptive_checkpoint': bool(adaptive_checkpoint),
+        'checkpoint_plan': checkpoint_plan,
+        'converged': converged, 'h2_converged': h2_converged,
+        'h4_converged': h4_converged, 'flow_sufficient': converged,
+        'H2_offdiag_max': off2, 'H4_offdiag_max': off4,
+        'h2_cutoff': float(cutoff), 'h4_cutoff': None if h4_cutoff is None else float(h4_cutoff),
+        'flow_lmax_requested': flow_lmax_requested,
+        'flow_lmax_used': flow_lmax_used,
+        'flow_lmax_reached': float(grid[final_step]),
+        'flow_time_reached': float(grid[final_step]),
+        'flow_grid_size_requested': int(requested_grid_size),
+        'flow_grid_size_used': int(flow_grid_size_used),
+        'flow_grid_generated': bool(generated_grid),
+        'flow_termination_reason': flow_termination_reason,
+        'checkpoint_storage': 'cpu', 'checkpoint_count': len(checkpoints),
+        'initialization': 'gpu_direct',
+        'live_state_device': str(device_n),
+        'flow_grid_storage': 'cpu_control',
+        'async_checkpoint_d2h': async_checkpoint_d2h,
+        'checkpoint_d2h': 'async_pinned_queue' if async_checkpoint_d2h else 'sync_pageable',
+        'checkpoint_d2h_bytes': checkpoint_d2h_bytes,
+        'checkpoint_pinned_staging_bytes': checkpoint_staging_bytes,
+        'checkpoint_cpu_bytes': sum(c.nbytes for c in checkpoints),
+        'checkpoint_gpu_bytes': sum(tensor_bytes((t,)) for c in checkpoints for t in c.tensors if t.is_cuda),
+        'checkpoint_steps': [c.step for c in checkpoints],
+        'checkpoint_dense_bytes': len(checkpoints) * per_h,
+        'checkpoint_compression_ratio': sum(c.nbytes for c in checkpoints) / (len(checkpoints) * per_h),
+        'checkpoint_compression': checkpoint_compression,
+        'compression_device': compression_device,
+        'compression_queue_size': compression_queue_size,
+        'compression_cpu_pending_peak_bytes': checkpoint_writer.cpu_pending_peak_bytes,
+        'compression_d2d_bytes': checkpoint_writer.compression_d2d_bytes,
+        'compression_calibration': checkpoint_writer.calibrations,
+        'compression_parameters': dict(eps=compression_eps, atol=compression_atol,
+                                       rtol=compression_rtol, max_rank=compression_max_rank,
+                                       oversample=compression_oversample, niter=compression_niter,
+                                       min_savings=compression_min_savings, seed=compression_seed),
+        'checkpoint_formats': {kind: sum(c.kind == kind for c in checkpoints)
+                               for kind in ('dense', 'coo', 'rsvd')},
+        'checkpoint_compression_records': [dict(
+            step=c.step, format=c.kind, bytes=c.nbytes, device=c.compression_device,
+            max_abs_error=c.max_abs_error, max_scaled_error=c.max_scaled_error,
+            relative_fro_error=c.relative_fro_error, fallback=c.fallback,
+            rank=int(c.tensors[2].numel()) if c.kind == 'rsvd' else None,
+        ) for c in checkpoints],
+        'segment_trajectory_max_bytes': max_segment_points * per_h,
+        'replay_max_points': replay_max_points,
+        'replay_steps': sum(replay_counts),
+        'pinned_staging_bytes': staging_peak['host'],
+        'gpu_staging_bytes': staging_peak['gpu'],
+        'segment_slots': int(slot_state['active']),
+        'segment_slots_initial': int(slot_state['initial']),
+        'segment_slots_max': int(slot_state['maximum']),
+        'adaptive_scheduling': bool(adaptive_scheduling),
+        'adaptive_window': int(adaptive_window),
+        'adaptive_memory_fraction': float(adaptive_memory_fraction),
+        'adaptive_hysteresis': float(adaptive_hysteresis),
+        'gpu_ids': list(ids), 'batch_size': batch_size,
+        'rtol': rtol, 'atol': atol, 'prefetch': bool(prefetch),
+        'solver': solver, 'substeps': substeps,
+        'reverse_max_step': reverse_max_step,
+        'backward_h_check_passed': True,
+        'h_step_roundtrip_max_abs': float(h_error),
+        'h_step_roundtrip_max_scaled': float(h_scaled_error),
+        'flow_mode': 'coupled_dynamic',
+        'reverse_anchor': 'each_step_right_endpoint',
+        'reverse_h_policy': 'recomputed_trajectory_anchor_discard_integrated_h',
+        'nfe': nfe, 'ode_solves': solves,
+        'transfers': transfer_stats,
+        'telemetry': telemetry_report,
+        'timing': {
+            'forward_joint_s': forward_s, 'time_evo_s': time_evo_s,
+            'backward_pipeline_s': backward_s, 'backward_joint_s': reverse_ode_s,
+            'segment_wait_s': wait_s, 'h_recompute_gpu_s': _event_seconds(recompute_events),
+            'h2d_copy_gpu_s': _event_seconds(h2d_events),
+            'd2d_copy_gpu_s': _event_seconds(d2d_events),
+            'checkpoint_d2h_gpu_s': _event_seconds(checkpoint_d2h_events),
+            'checkpoint_encode_s': checkpoint_writer.encode_s,
+        },
+    }
+    if diagnostics:
+        h_roundtrip = float(h_error)
+        output['diagnostics'] = {
+            'h_step_roundtrip_max_abs': h_roundtrip,
+            'recompute_endpoint_max_abs': float(recompute_error),
+            'backward_h_check_passed': True,
+            'h_step_roundtrip_max_scaled': float(h_scaled_error),
+        }
+        if float(t_val) == 0.0:
+            expected_op2 = torch.zeros_like(op2)
+            expected_idx = torch.arange(n, device=device_n)
+            expected_op2[expected_idx, expected_idx, expected_idx] = 1.0
+            output['diagnostics']['operator_roundtrip_max_abs'] = max(
+                float((op2 - expected_op2).abs().max()),
+                float(op4.abs().max()),
+                float(op2i.abs().max()), float(op4i.abs().max()))
+    if return_operators:
+        output['operators'] = {
+            'forward2': forward_ops[0], 'forward4': forward_ops[1],
+            'backward2': torch.complex(op2, op2i).cpu().numpy(),
+            'backward4': torch.complex(op4, op4i).cpu().numpy(),
+        }
+    for dev in devices:
+        torch.cuda.synchronize(dev)
+    peak_allocated = {str(dev.index): int(torch.cuda.max_memory_allocated(dev)) for dev in devices}
+    current_allocated = {str(dev.index): int(torch.cuda.memory_allocated(dev)) for dev in devices}
+    output['elapsed_s'] = time.perf_counter() - started
+    output['timing']['total_s'] = output['elapsed_s']
+    output['peak_allocated_bytes'] = peak_allocated
+    output['current_allocated_bytes'] = current_allocated
+    output['peak_memory_bytes'] = max(peak_allocated.values(), default=0)
+    return output
+
+
+
+def flow_imb_baseline_dynamic(
+    n,
+    hamiltonian,
+    dl_list,
+    qmax,
+    cutoff,
+    t_val=0.0,
+    *,
+    device=None,
+    rtol=1e-6,
+    atol=1e-6,
+    solver='dopri5',
+    substeps=32,
+    operator_h_mode='dynamic',
+    diagnostics=False,
+    return_operators=False,
+    return_trajectory=False,
+):
+    """Serial baseline with a full CPU trajectory anchoring each operator step.
+
+    First integrate H alone and retain every ``dl_list`` endpoint in CPU memory.
+    Then evolve each site's operator serially, using the stored H endpoints:
+
+    * ``operator_h_mode='fixed'`` uses H(l_k) throughout [l_k, l_{k+1}], matching
+      the original branch-0 operator driver;
+    * ``operator_h_mode='dynamic'`` jointly integrates H and O, starting from
+      stored H(l_k) forwards and H(l_{k+1}) backwards. Each RHS evaluation builds
+      eta from the evolving H; there is no trajectory interpolation.
+
+    Dynamic mode re-integrates H locally for each operator and interval. Discard
+    that H endpoint after each solve and re-anchor from the saved trajectory;
+    only the operator state continues between intervals. Reverse stability
+    depends on the input grid spacing. There is no operator batching,
+    compression, prefetch, or pipeline overlap.
+    """
+    if torch is None or torch_odeint is None:
+        raise ImportError('flow_imb_baseline_dynamic requires torch and torchdiffeq')
+    if int(n) != n or n < 1 or int(qmax) != qmax or qmax < 1:
+        raise ValueError('n and qmax must be positive integers')
+    n = int(n)
+    grid = np.asarray(dl_list, dtype=np.float64)
+    if grid.ndim != 1 or not len(grid):
+        raise ValueError('dl_list must be a nonempty one-dimensional grid')
+    grid = grid[:int(qmax)]
+    if not np.isfinite(grid).all() or np.any(np.diff(grid) <= 0):
+        raise ValueError('dl_list must be finite and strictly increasing')
+    if not np.isfinite(cutoff) or cutoff < 0 or not np.isfinite(t_val):
+        raise ValueError('cutoff must be finite and nonnegative; t_val must be finite')
+    rtol, atol = float(rtol), float(atol)
+    if not (np.isfinite(rtol) and np.isfinite(atol) and rtol > 0 and atol > 0):
+        raise ValueError('rtol and atol must be finite and positive')
+    solver = str(solver).lower()
+    if solver not in ('dopri5', 'rk4'):
+        raise ValueError("solver must be 'dopri5' or 'rk4'")
+    substeps = int(substeps)
+    if substeps < 1:
+        raise ValueError('substeps must be a positive integer')
+    operator_h_mode = str(operator_h_mode).lower()
+    if operator_h_mode not in ('dynamic', 'fixed'):
+        raise ValueError("operator_h_mode must be 'dynamic' or 'fixed'")
+
+    # Baseline semantics: CPU is the default. CUDA is an explicit comparison
+    # device and does not change the flow equations or storage schedule.
+    if device is None:
+        device = 'cpu'
+    device = torch.device(device)
+    if device.type == 'cuda':
+        if not torch.cuda.is_available():
+            raise RuntimeError('CUDA is unavailable')
+        if device.index is not None and device.index >= torch.cuda.device_count():
+            raise ValueError(f'unavailable CUDA device: {device}')
+
+    h2_init = torch.tensor(np.array(hamiltonian.H2_spinless), dtype=torch.float32, device=device)
+    h4_init = torch.tensor(np.array(hamiltonian.H4_spinless), dtype=torch.float32, device=device)
+    if h2_init.shape != (n, n) or h4_init.shape != (n, n, n, n):
+        raise ValueError('Hamiltonian shapes do not match n')
+    if not bool(torch.isfinite(h2_init).all()) or not bool(torch.isfinite(h4_init).all()):
+        raise ValueError('Hamiltonian contains nonfinite values')
+
+    ex_mask, no_mask = _ex_helper_torch(n, device), _no_helper_torch(n, device)
+    nfe = {'hamiltonian': 0, 'operator_forward': 0, 'operator_backward': 0}
+    solves = {'hamiltonian': 0, 'operator_forward': 0, 'operator_backward': 0}
+
+    def _eta(h2, h4):
+        return _build_eta_torch(h2, h4, ex_mask, no_mask)
+
+    def _h_derivative(h2, h4, eta=None):
+        nfe['hamiltonian'] += 1
+        eta2, eta4 = _eta(h2, h4) if eta is None else eta
+        dh2 = _con22_torch(eta2, h2)
+        dh4 = _con42_torch(eta4, h2, no_mask) + _con24_torch(eta2, h4, no_mask)
+        return dh2, dh4
+
+    def _operator_derivative(eta2, eta4, o2, o4):
+        do2 = _con22_torch(eta2, o2)
+        do4 = _con42_torch(eta4, o2, no_mask) + _con24_torch(eta2, o4, no_mask)
+        return do2, do4
+
+    def _solve(rhs, state, delta, counter):
+        solves[counter] += 1
+        times = torch.tensor([0.0, float(delta)], dtype=torch.float64, device=device)
+        if solver == 'rk4':
+            options = {'step_size': abs(float(delta)) / substeps}
+        else:
+            options = {'max_num_steps': 10000, 'step_t': times[1:]}
+        with torch.no_grad():
+            solution = torch_odeint(rhs, state, times, rtol=rtol, atol=atol,
+                                    method=solver, options=options)
+        return tuple(value[-1].detach().clone() for value in solution)
+
+    def _offdiag(h2, h4):
+        off2 = float((h2 - torch.diag(torch.diag(h2))).abs().max())
+        off4 = float((h4.reshape(-1) * (1.0 - ex_mask)).abs().max())
+        if not np.isfinite((off2, off4)).all():
+            raise RuntimeError('Nonfinite Hamiltonian during baseline flow')
+        return off2, off4
+
+    def _fixed_operator_rhs_factory(h2_left, h4_left, backward=False):
+        def rhs(t, state):
+            eta2, eta4 = _eta(h2_left, h4_left)
+            if backward:
+                o2r, o4r, o2i, o4i = state
+                nfe['operator_backward'] += 1
+                dr2, dr4 = _operator_derivative(eta2, eta4, o2r, o4r)
+                di2, di4 = _operator_derivative(eta2, eta4, o2i, o4i)
+                return tuple(-value for value in (dr2, dr4, di2, di4))
+
+            o2, o4 = state
+            nfe['operator_forward'] += 1
+            return _operator_derivative(eta2, eta4, o2, o4)
+
+        return rhs
+
+    def _forward_joint_rhs(t, state):
+        h2, h4, o2, o4 = state
+        eta = _eta(h2, h4)
+        nfe['operator_forward'] += 1
+        return (*_h_derivative(h2, h4, eta),
+                *_operator_derivative(*eta, o2, o4))
+
+    def _backward_joint_rhs(s, state):
+        h2, h4, o2r, o4r, o2i, o4i = state
+        eta = _eta(h2, h4)
+        nfe['operator_backward'] += 1
+        # s increases from the right endpoint towards the left: negate H and O.
+        return tuple(-value for value in (
+            *_h_derivative(h2, h4, eta),
+            *_operator_derivative(*eta, o2r, o4r),
+            *_operator_derivative(*eta, o2i, o4i)))
+
+    def _sync():
+        if device.type == 'cuda':
+            torch.cuda.synchronize(device)
+
+    def _initial_operator(site):
+        o2 = torch.zeros((n, n), dtype=torch.float32, device=device)
+        o2[site, site] = 1.0
+        o4 = torch.zeros((n, n, n, n), dtype=torch.float32, device=device)
+        return o2, o4
+
+    started = time.perf_counter()
+    h_flow_started = time.perf_counter()
+    h2_cur, h4_cur = h2_init.clone(), h4_init.clone()
+    h2_trajectory = [h2_cur.cpu()]
+    h4_trajectory = [h4_cur.cpu()]
+    off2, off4 = _offdiag(h2_cur, h4_cur)
+    final_step = 0
+    while final_step < len(grid) - 1 and off2 > cutoff:
+        delta = float(grid[final_step + 1] - grid[final_step])
+        h2_cur, h4_cur = _solve(
+            lambda t, state: _h_derivative(*state), (h2_cur, h4_cur),
+            delta, 'hamiltonian')
+        h2_trajectory.append(h2_cur.cpu())
+        h4_trajectory.append(h4_cur.cpu())
+        final_step += 1
+        off2, off4 = _offdiag(h2_cur, h4_cur)
+    _sync()
+    h_flow_s = time.perf_counter() - h_flow_started
+    converged = off2 <= cutoff
+    h2_final, h4_final = h2_cur.clone(), h4_cur.clone()
+
+    # Stored endpoints anchor each interval. Dynamic mode evolves a local H
+    # together with O, then discards H without modifying the saved trajectory.
+    forward_ops, backward_ops = [], []
+    imblist = np.zeros(n, dtype=np.float64)
+    forward_s = 0.0
+    evo_s = 0.0
+    backward_s = 0.0
+    operator_roundtrip_error = 0.0
+
+    for site in range(n):
+        o2, o4 = _initial_operator(site)
+        site_forward_started = time.perf_counter()
+        for k in range(final_step):
+            delta = float(grid[k + 1] - grid[k])
+            h2_left = h2_trajectory[k].to(device)
+            h4_left = h4_trajectory[k].to(device)
+            if operator_h_mode == 'dynamic':
+                result = _solve(_forward_joint_rhs, (h2_left, h4_left, o2, o4),
+                                delta, 'operator_forward')
+                o2, o4 = result[2:]
+                del result
+            else:
+                rhs = _fixed_operator_rhs_factory(h2_left, h4_left)
+                o2, o4 = _solve(rhs, (o2, o4), delta, 'operator_forward')
+                del rhs
+            del h2_left, h4_left
+        _sync()
+        forward_s += time.perf_counter() - site_forward_started
+        if return_operators:
+            forward_ops.append((o2.cpu().numpy(), o4.cpu().numpy()))
+
+        evo_started = time.perf_counter()
+        e2, e4 = _time_evolve_n2_n4_torch(o2, o4, h2_final, h4_final,
+                                           float(t_val), n)
+        o2r, o4r, o2i, o4i = e2.real, e4.real, e2.imag, e4.imag
+        del e2, e4, o2, o4
+        _sync()
+        evo_s += time.perf_counter() - evo_started
+
+        site_backward_started = time.perf_counter()
+        for k in range(final_step - 1, -1, -1):
+            delta = float(grid[k + 1] - grid[k])
+            anchor = k + 1 if operator_h_mode == 'dynamic' else k
+            h2_anchor = h2_trajectory[anchor].to(device)
+            h4_anchor = h4_trajectory[anchor].to(device)
+            if operator_h_mode == 'dynamic':
+                result = _solve(_backward_joint_rhs,
+                                (h2_anchor, h4_anchor, o2r, o4r, o2i, o4i),
+                                delta, 'operator_backward')
+                o2r, o4r, o2i, o4i = result[2:]
+                del result
+            else:
+                rhs = _fixed_operator_rhs_factory(h2_anchor, h4_anchor, backward=True)
+                o2r, o4r, o2i, o4i = _solve(
+                    rhs, (o2r, o4r, o2i, o4i), delta, 'operator_backward')
+                del rhs
+            del h2_anchor, h4_anchor
+        _sync()
+        backward_s += time.perf_counter() - site_backward_started
+        op2 = torch.complex(o2r, o2i)
+        op4 = torch.complex(o4r, o4i)
+        idx = torch.arange(n, device=device)
+        occupation = (idx % 2 == 0).to(op2.dtype)
+        pair_mask = occupation[:, None] * occupation[None, :]
+        pair_mask.fill_diagonal_(0)
+        density2 = torch.diagonal(op2, dim1=-2, dim2=-1) @ occupation
+        density4 = (op4[idx[:, None], idx[:, None], idx[None, :], idx[None, :]]
+                    - op4[idx[:, None], idx[None, :], idx[None, :], idx[:, None]])
+        density = density2.sum() + (density4 * pair_mask).sum()
+        imblist[site] = float(((-1) ** site) * density.real / n)
+        if float(t_val) == 0.0:
+            expected2 = torch.zeros((n, n), dtype=op2.dtype, device=device)
+            expected2[site, site] = 1.0
+            operator_roundtrip_error = max(
+                operator_roundtrip_error,
+                float((op2 - expected2).abs().max()),
+                float(op4.abs().max()),
+            )
+        if return_operators:
+            backward_ops.append((op2.cpu().numpy(), op4.cpu().numpy()))
+
+    _sync()
+    elapsed = time.perf_counter() - started
+    h2_cpu_final = h2_final.cpu().numpy()
+    h4_cpu_final = h4_final.cpu().numpy()
+    idx_cpu = np.arange(n)
+    hfint = (h4_cpu_final[idx_cpu[:, None], idx_cpu[:, None], idx_cpu[None, :], idx_cpu[None, :]]
+             - h4_cpu_final[idx_cpu[:, None], idx_cpu[None, :], idx_cpu[None, :], idx_cpu[:, None]])
+    lbits = np.array([
+        np.median(np.log10(np.maximum(
+            np.abs(np.diag(hfint, q) + np.diag(hfint, -q)) / 2.0, 1e-30)))
+        for q in range(1, n)
+    ], dtype=np.float64)
+
+    output = {
+        'H0_diag': h2_cpu_final,
+        'Hint_diag': h4_cpu_final,
+        'LIOM Interactions': lbits,
+        'Imbalance': float(2.0 * imblist.sum()),
+        'elapsed_s': elapsed,
+        'steps_evolved': int(final_step),
+        'converged': bool(converged),
+        'H2_offdiag_max': float(off2),
+        'H4_offdiag_max': float(off4),
+        'flow_mode': ('baseline_step_anchored_joint' if operator_h_mode == 'dynamic'
+                      else 'baseline_reuse_h_trajectory'),
+        'operator_evolution': 'coupled_dynamic' if operator_h_mode == 'dynamic' else 'fixed_h_ode',
+        'operator_h_mode': operator_h_mode,
+        'trajectory_interpolation': 'none',
+        'trajectory_storage': 'full_cpu',
+        'trajectory_cpu_bytes': int(sum(x.numel() * x.element_size()
+                                        for x in h2_trajectory + h4_trajectory)),
+        'trajectory_steps': len(h2_trajectory),
+        'device': str(device),
+        'rtol': rtol,
+        'atol': atol,
+        'solver': solver,
+        'substeps': substeps,
+        'nfe': nfe,
+        'ode_solves': solves,
+        'timing': {
+            'h_flow_s': float(h_flow_s),
+            'operator_forward_s': float(forward_s),
+            'time_evo_s': float(evo_s),
+            'operator_backward_s': float(backward_s),
+            'total_s': elapsed,
+        },
+    }
+    if diagnostics:
+        output['diagnostics'] = {
+            'hamiltonian_reintegrations_during_operator_flow': (
+                solves['operator_forward'] + solves['operator_backward']
+                if operator_h_mode == 'dynamic' else 0),
+        }
+        if float(t_val) == 0.0:
+            output['diagnostics']['operator_roundtrip_max_abs'] = float(operator_roundtrip_error)
+    if return_trajectory:
+        output['trajectory'] = {
+            'H2': torch.stack(h2_trajectory).numpy(),
+            'H4': torch.stack(h4_trajectory).numpy(),
+            'dl_list': grid[:final_step + 1].copy(),
+        }
+    if return_operators:
+        output['operators'] = {
+            'forward2': np.stack([x[0] for x in forward_ops]),
+            'forward4': np.stack([x[1] for x in forward_ops]),
+            'backward2': np.stack([x[0] for x in backward_ops]),
+            'backward4': np.stack([x[1] for x in backward_ops]),
+        }
+    return output
