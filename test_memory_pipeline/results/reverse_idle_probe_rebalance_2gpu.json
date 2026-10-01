@@ -1,0 +1,213 @@
+{
+  "cases": [
+    {
+      "n": 25,
+      "gpu_ids": [
+        0,
+        1
+      ],
+      "slots_requested": 2,
+      "adaptive_scheduling": true,
+      "wall_s": 7.605577208101749,
+      "reverse_wall_s": 4.617937788367271,
+      "d2d_gpu_s": 0.0040793920159339905,
+      "h2d_gpu_s": 0.004278463989496231,
+      "segment_count": 6,
+      "steady_segment_count": 4,
+      "reverse_batch_sizes": [
+        12,
+        13
+      ],
+      "rebalance_history": [
+        {
+          "segment": 1,
+          "producer_s": 0.11362509155273437,
+          "h_recompute_short": true,
+          "counts_before": [
+            13,
+            12
+          ],
+          "target_counts": [
+            12,
+            13
+          ],
+          "operator_rate_s": [
+            0.2956775653545673,
+            0.2871651814778646
+          ],
+          "predicted_old_s": 3.9574334411621095,
+          "predicted_new_s": 3.7331473592122393,
+          "moved": false,
+          "migration_requested": true,
+          "decision": "measure"
+        },
+        {
+          "segment": 2,
+          "producer_s": 0.01495961570739746,
+          "h_recompute_short": true,
+          "counts_before": [
+            13,
+            12
+          ],
+          "target_counts": [
+            12,
+            13
+          ],
+          "operator_rate_s": [
+            0.15156614274245042,
+            0.14858794530232747
+          ],
+          "predicted_old_s": 1.985319471359253,
+          "predicted_new_s": 1.931643288930257,
+          "moved": true,
+          "migration_requested": true,
+          "decision": "apply",
+          "counts_after": [
+            12,
+            13
+          ],
+          "redistribution_bytes": 3130000
+        },
+        {
+          "segment": 4,
+          "producer_s": 0.015263744354248047,
+          "h_recompute_short": true,
+          "counts_before": [
+            12,
+            13
+          ],
+          "target_counts": [
+            12,
+            13
+          ],
+          "operator_rate_s": [
+            0.07953500733008752,
+            0.07781038876068898
+          ],
+          "predicted_old_s": 1.0115350538889567,
+          "predicted_new_s": 1.0115350538889567,
+          "moved": false,
+          "migration_requested": false,
+          "decision": "measure"
+        }
+      ],
+      "r_gpu_id": 0,
+      "r_work_s": 0.46044261932373043,
+      "r_between_segments_s": 0.13467340578651057,
+      "r_gap_fraction": 0.2262977303653742,
+      "r_post_h_gap_s": 0.000804856300354026,
+      "r_checkpoint_host_wait_s": 2.119690179824829e-05,
+      "r_checkpoint_not_ready_count": 0,
+      "r_credit_host_wait_s": 1.2509524822235107e-05,
+      "d2d_submit_host_s": 0.0028593018651008606,
+      "remote": [
+        {
+          "gpu_id": 1,
+          "operator_work_s": 0.4253286437988281,
+          "between_segments_s": 0.561267698287964,
+          "data_wait_s": 0.0003696640031412244,
+          "gap_fraction": 0.5690544140584395
+        }
+      ],
+      "slot_initial": 2,
+      "slot_final": 2,
+      "slot_max": 4,
+      "slot_changes": [],
+      "rebalance_rendezvous": [
+        {
+          "requested_after": 0,
+          "boundary": 1,
+          "requested_s": 3.963260866701603,
+          "completed_s": 4.207967557013035,
+          "moved": true
+        }
+      ],
+      "steady_rows": [
+        {
+          "index": 1,
+          "h_gpu_cycle_s": 0.11200921630859376,
+          "r_between_segments_gpu_s": 4.0959999896585945e-06,
+          "r_post_h_gpu_gap_s": 0.00013823890686036344,
+          "checkpoint_ready_before_recompute": true,
+          "checkpoint_prefetch_host_wait_s": 3.7848949432373047e-06,
+          "producer_credit_wait_s": 4.76837158203125e-06,
+          "operator_batch_sizes": [
+            13,
+            12
+          ],
+          "remote_between_s": [
+            0.01509171199798584,
+            0.4105062255859375
+          ],
+          "remote_data_wait_s": [
+            1.0239999741315842e-05,
+            0.0001955839991569519
+          ]
+        },
+        {
+          "index": 2,
+          "h_gpu_cycle_s": 0.1375037384033203,
+          "r_between_segments_gpu_s": 0.13456690979003907,
+          "r_post_h_gpu_gap_s": 0.0002672567367553724,
+          "checkpoint_ready_before_recompute": true,
+          "checkpoint_prefetch_host_wait_s": 4.500150680541992e-06,
+          "producer_credit_wait_s": 2.6151537895202637e-06,
+          "operator_batch_sizes": [
+            12,
+            13
+          ],
+          "remote_between_s": [
+            0.1488291778564453,
+            0.12532838439941407
+          ],
+          "remote_data_wait_s": [
+            0.00016179199516773223,
+            8.908800035715103e-05
+          ]
+        },
+        {
+          "index": 3,
+          "h_gpu_cycle_s": 0.10553036499023437,
+          "r_between_segments_gpu_s": 9.932799637317657e-05,
+          "r_post_h_gpu_gap_s": 0.00022015762329101463,
+          "checkpoint_ready_before_recompute": true,
+          "checkpoint_prefetch_host_wait_s": 9.924173355102539e-06,
+          "producer_credit_wait_s": 2.644956111907959e-06,
+          "operator_batch_sizes": [
+            12,
+            13
+          ],
+          "remote_between_s": [
+            0.015481856346130371,
+            0.010507264137268067
+          ],
+          "remote_data_wait_s": [
+            0.0001013759970664978,
+            7.577600330114365e-05
+          ]
+        },
+        {
+          "index": 4,
+          "h_gpu_cycle_s": 0.10539929962158204,
+          "r_between_segments_gpu_s": 3.0720001086592673e-06,
+          "r_post_h_gpu_gap_s": 0.0001792030334472755,
+          "checkpoint_ready_before_recompute": true,
+          "checkpoint_prefetch_host_wait_s": 2.987682819366455e-06,
+          "producer_credit_wait_s": 2.4810433387756348e-06,
+          "operator_batch_sizes": [
+            12,
+            13
+          ],
+          "remote_between_s": [
+            0.016655359268188476,
+            0.014925824165344239
+          ],
+          "remote_data_wait_s": [
+            7.065600156784058e-05,
+            9.216000325977802e-06
+          ]
+        }
+      ]
+    }
+  ]
+}

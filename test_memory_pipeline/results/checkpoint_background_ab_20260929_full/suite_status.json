@@ -1,0 +1,82 @@
+{
+  "state": "complete",
+  "supervisor_pid": 2225899,
+  "started_at": 1790653388.915036,
+  "plan": [
+    {
+      "name": "n25_forward_1_before",
+      "variant": "before",
+      "n": 25,
+      "full": false
+    },
+    {
+      "name": "n25_forward_2_after",
+      "variant": "after",
+      "n": 25,
+      "full": false
+    },
+    {
+      "name": "n25_forward_3_after",
+      "variant": "after",
+      "n": 25,
+      "full": false
+    },
+    {
+      "name": "n25_forward_4_before",
+      "variant": "before",
+      "n": 25,
+      "full": false
+    },
+    {
+      "name": "n49_full_after",
+      "variant": "after",
+      "n": 49,
+      "full": true
+    }
+  ],
+  "completed": [
+    {
+      "name": "n25_forward_1_before",
+      "variant": "before",
+      "n": 25,
+      "full": false,
+      "returncode": 0,
+      "completed_at": 1790653982.0557907
+    },
+    {
+      "name": "n25_forward_2_after",
+      "variant": "after",
+      "n": 25,
+      "full": false,
+      "returncode": 0,
+      "completed_at": 1790654575.1716323
+    },
+    {
+      "name": "n25_forward_3_after",
+      "variant": "after",
+      "n": 25,
+      "full": false,
+      "returncode": 0,
+      "completed_at": 1790655137.9990394
+    },
+    {
+      "name": "n25_forward_4_before",
+      "variant": "before",
+      "n": 25,
+      "full": false,
+      "returncode": 0,
+      "completed_at": 1790655746.4699416
+    },
+    {
+      "name": "n49_full_after",
+      "variant": "after",
+      "n": 49,
+      "full": true,
+      "returncode": 0,
+      "completed_at": 1790661138.721477
+    }
+  ],
+  "active": null,
+  "heartbeat_at": 1790661123.2535715,
+  "completed_at": 1790661138.8064804
+}

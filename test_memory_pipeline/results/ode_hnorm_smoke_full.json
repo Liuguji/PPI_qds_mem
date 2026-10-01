@@ -1,0 +1,242 @@
+{
+  "passed": true,
+  "gpu_ids": [
+    0,
+    1
+  ],
+  "scipy_max_absolute_errors": {
+    "H0_diag": 5.338004232413596e-06,
+    "Hint": 2.99779415610657e-07,
+    "forward2": 6.574393188629735e-06,
+    "forward4": 3.9947590753548756e-08,
+    "backward2": 1.0807254403610855e-05,
+    "backward4": 4.12714738116762e-08
+  },
+  "cases": [
+    {
+      "name": "roundtrip",
+      "imbalance": 0.9999903440475464,
+      "diagnostics": {
+        "h_step_roundtrip_max_abs": 6.9141387939453125e-06,
+        "recompute_endpoint_max_abs": 4.291534423828125e-06,
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 31.15207290649414,
+        "operator_roundtrip_max_abs": 1.4126300811767578e-05
+      },
+      "elapsed_s": 2.179341144859791,
+      "checkpoint_steps": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "ode_solves": {
+        "forward_joint": 8,
+        "recompute_h": 16,
+        "backward_joint": 32
+      }
+    },
+    {
+      "name": "complex_time",
+      "imbalance": 0.9986836910247803,
+      "diagnostics": {
+        "h_step_roundtrip_max_abs": 6.9141387939453125e-06,
+        "recompute_endpoint_max_abs": 4.291534423828125e-06,
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 31.15207290649414
+      },
+      "elapsed_s": 1.748809814453125,
+      "checkpoint_steps": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "ode_solves": {
+        "forward_joint": 8,
+        "recompute_h": 16,
+        "backward_joint": 32
+      }
+    },
+    {
+      "name": "synchronous_copy",
+      "imbalance": 0.9986836910247803,
+      "diagnostics": {
+        "h_step_roundtrip_max_abs": 6.9141387939453125e-06,
+        "recompute_endpoint_max_abs": 4.291534423828125e-06,
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 31.15207290649414
+      },
+      "elapsed_s": 1.7323633879423141,
+      "checkpoint_steps": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "ode_solves": {
+        "forward_joint": 8,
+        "recompute_h": 16,
+        "backward_joint": 32
+      }
+    },
+    {
+      "name": "synchronous_checkpoint_d2h",
+      "imbalance": 0.9986836910247803,
+      "diagnostics": {
+        "h_step_roundtrip_max_abs": 6.9141387939453125e-06,
+        "recompute_endpoint_max_abs": 4.291534423828125e-06,
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 31.15207290649414
+      },
+      "elapsed_s": 1.6358276158571243,
+      "checkpoint_steps": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "ode_solves": {
+        "forward_joint": 8,
+        "recompute_h": 16,
+        "backward_joint": 32
+      }
+    },
+    {
+      "name": "one_step_checkpoints",
+      "imbalance": 0.9986836910247803,
+      "diagnostics": {
+        "h_step_roundtrip_max_abs": 6.9141387939453125e-06,
+        "recompute_endpoint_max_abs": 4.291534423828125e-06,
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 31.15207290649414
+      },
+      "elapsed_s": 1.6232534646987915,
+      "checkpoint_steps": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "ode_solves": {
+        "forward_joint": 8,
+        "recompute_h": 16,
+        "backward_joint": 32
+      }
+    },
+    {
+      "name": "one_segment",
+      "imbalance": 0.9986793994903564,
+      "diagnostics": {
+        "h_step_roundtrip_max_abs": 8.344650268554688e-06,
+        "recompute_endpoint_max_abs": 1.239776611328125e-05,
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 26.403413772583008
+      },
+      "elapsed_s": 1.688376046717167,
+      "checkpoint_steps": [
+        0,
+        4
+      ],
+      "ode_solves": {
+        "forward_joint": 8,
+        "recompute_h": 16,
+        "backward_joint": 32
+      }
+    },
+    {
+      "name": "single_gpu",
+      "imbalance": 0.9986836910247803,
+      "diagnostics": {
+        "h_step_roundtrip_max_abs": 6.9141387939453125e-06,
+        "recompute_endpoint_max_abs": 4.291534423828125e-06,
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 31.15207290649414
+      },
+      "elapsed_s": 1.3110534325242043,
+      "checkpoint_steps": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "ode_solves": {
+        "forward_joint": 4,
+        "recompute_h": 16,
+        "backward_joint": 16
+      }
+    },
+    {
+      "name": "fixed_rk4",
+      "imbalance": 0.9986892938613892,
+      "diagnostics": {
+        "h_step_roundtrip_max_abs": 7.450580596923828e-09,
+        "recompute_endpoint_max_abs": 4.76837158203125e-07,
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 0.18565228581428528
+      },
+      "elapsed_s": 2.7294278517365456,
+      "checkpoint_steps": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "ode_solves": {
+        "forward_joint": 8,
+        "recompute_h": 16,
+        "backward_joint": 32
+      }
+    },
+    {
+      "name": "already_diagonal",
+      "imbalance": 1.0,
+      "diagnostics": {
+        "h_step_roundtrip_max_abs": 0.0,
+        "recompute_endpoint_max_abs": 0.0,
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 0.0,
+        "operator_roundtrip_max_abs": 0.0
+      },
+      "elapsed_s": 0.013823054730892181,
+      "checkpoint_steps": [
+        0
+      ],
+      "ode_solves": {
+        "forward_joint": 0,
+        "recompute_h": 0,
+        "backward_joint": 0
+      }
+    },
+    {
+      "name": "zero_intervals",
+      "imbalance": 1.0,
+      "diagnostics": {
+        "h_step_roundtrip_max_abs": 0.0,
+        "recompute_endpoint_max_abs": 0.0,
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 0.0,
+        "operator_roundtrip_max_abs": 0.0
+      },
+      "elapsed_s": 0.013372652232646942,
+      "checkpoint_steps": [
+        0
+      ],
+      "ode_solves": {
+        "forward_joint": 0,
+        "recompute_h": 0,
+        "backward_joint": 0
+      }
+    }
+  ],
+  "worker_error_propagation": true,
+  "consumer_error_propagation": true,
+  "replay_memory_limit": true
+}

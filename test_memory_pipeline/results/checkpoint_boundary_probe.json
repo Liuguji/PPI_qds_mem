@@ -1,0 +1,69 @@
+{
+  "passed": true,
+  "cases": [
+    {
+      "factor": 1.0,
+      "diagnostics": {
+        "check_backward_h": true,
+        "h_step_roundtrip_max_abs": 0.0006465911865234375,
+        "recompute_endpoint_max_abs": null,
+        "recompute_endpoint_check": "not_applicable_saved_endpoints_reused",
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 59.10727310180664,
+        "operator_roundtrip_max_abs": 4.696846008300781e-05
+      },
+      "replay_steps": 177,
+      "h_recompute_steps": 174,
+      "ode_solves": {
+        "forward_joint": 14,
+        "recompute_h": 174,
+        "backward_joint": 354
+      },
+      "imbalance": 1.0000133514404297,
+      "previous_diagnostics": {
+        "check_backward_h": true,
+        "h_step_roundtrip_max_abs": 8.487701416015625e-05,
+        "recompute_endpoint_max_abs": 0.0006647109985351562,
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 6.504755020141602,
+        "operator_roundtrip_max_abs": 5.137920379638672e-05
+      },
+      "max_operator_difference": {
+        "backward2": 2.8789043426513672e-05,
+        "backward4": 1.3634913784699165e-06
+      }
+    },
+    {
+      "factor": 0.5,
+      "diagnostics": {
+        "check_backward_h": true,
+        "h_step_roundtrip_max_abs": 0.0006017684936523438,
+        "recompute_endpoint_max_abs": null,
+        "recompute_endpoint_check": "not_applicable_saved_endpoints_reused",
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 60.4421501159668,
+        "operator_roundtrip_max_abs": 7.75456428527832e-05
+      },
+      "replay_steps": 347,
+      "h_recompute_steps": 344,
+      "ode_solves": {
+        "forward_joint": 14,
+        "recompute_h": 344,
+        "backward_joint": 694
+      },
+      "imbalance": 0.9999881982803345,
+      "previous_diagnostics": {
+        "check_backward_h": true,
+        "h_step_roundtrip_max_abs": 8.487701416015625e-05,
+        "recompute_endpoint_max_abs": 0.0006647109985351562,
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 6.504755020141602,
+        "operator_roundtrip_max_abs": 5.137920379638672e-05
+      },
+      "max_operator_difference": {
+        "backward2": 6.639957427978516e-05,
+        "backward4": 2.229200617875904e-06
+      }
+    }
+  ]
+}

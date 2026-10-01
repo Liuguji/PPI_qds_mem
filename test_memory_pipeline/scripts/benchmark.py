@@ -34,11 +34,17 @@ def main():
     ap.add_argument('--J', type=float, default=1.0)
     ap.add_argument('--delta', type=float, default=0.1)
     ap.add_argument('--seed', type=int, default=42)
+    ap.add_argument('--initialization', choices=('gpu-model', 'existing-array'), default='gpu-model',
+                    help='GPU model construction; existing-array preserves the CPU builder/RNG')
+    ap.add_argument('--check-operator-finite', action='store_true')
+    ap.add_argument('--check-backward-h', action='store_true',
+                    help='enable per-microstep reverse H endpoint comparison (default off)')
+    ap.add_argument('--checkpoint-prefetch-slots', type=int, default=4,
+                    help='encoded checkpoint prefetch capacity (minimum 2)')
     ap.add_argument('--qmax', type=int, default=8)
     ap.add_argument('--lmax', type=float, default=0.15)
     ap.add_argument('--cutoff', type=float, default=1e-6)
     ap.add_argument('--ckpt-step', type=int, default=3)
-    ap.add_argument('--batch-size', type=int)
     ap.add_argument('--t-val', type=float, default=0.0)
     ap.add_argument('--rtol', type=float, default=1e-6)
     ap.add_argument('--atol', type=float, default=1e-6)
@@ -74,8 +80,8 @@ def main():
         ap.set_defaults(**config)
     a = ap.parse_args()
     ids = tuple(int(x) for x in a.gpu_ids.split(','))
-    if not torch.cuda.is_available() or len(ids) not in (1, 2):
-        ap.error('one or two available CUDA GPUs are required')
+    if not torch.cuda.is_available() or len(ids) < 1:
+        ap.error('at least one available CUDA GPU is required')
     if any(i < 0 or i >= torch.cuda.device_count() for i in ids):
         ap.error('unavailable GPU')
     if a.qmax < 2 or a.lmax <= 0.001 or a.repeats < 1 or a.warmup < 0:
@@ -85,10 +91,15 @@ def main():
         ap.error('n must be L**dim for the project model builder')
     os.environ['PYFLOW_SEED'] = str(a.seed)
     np.random.seed(a.seed)
-    ham = hamiltonian('spinless fermion', a.dis_type, intr=True)
-    ham.build(a.n, a.dim, a.dis, a.J, x=0.0, delta=a.delta)
+    if a.initialization == 'existing-array' or a.compare_original:
+        # A production comparison must use the exact same disorder realization.
+        ham = hamiltonian('spinless fermion', a.dis_type, intr=True)
+        ham.build(a.n, a.dim, a.dis, a.J, x=0.0, delta=a.delta)
+    else:
+        ham = dict(dim=a.dim, dis_type=a.dis_type, d=a.dis, J=a.J,
+                   delta=a.delta, x=0.0, seed=a.seed)
     dl = np.logspace(-3, np.log10(a.lmax), a.qmax)
-    common = dict(t_val=a.t_val, ckpt_step=a.ckpt_step, batch_size=a.batch_size or a.n)
+    common = dict(t_val=a.t_val, ckpt_step=a.ckpt_step)
 
     def call(original=False):
         if not original:
@@ -99,6 +110,9 @@ def main():
                                                 reverse_max_step=a.reverse_max_step,
                                                 replay_max_points=a.replay_max_points,
                                                 diagnostics=a.diagnostics,
+                                                check_operator_finite=a.check_operator_finite,
+                                                check_backward_h=a.check_backward_h,
+                                                checkpoint_prefetch_slots=a.checkpoint_prefetch_slots,
                                                 checkpoint_compression=a.checkpoint_compression,
                                                 compression_device=a.compression_device,
                                                 compression_eps=a.compression_eps,
@@ -146,24 +160,52 @@ def main():
             for i in ids:
                 torch.cuda.synchronize(i)
             fields = ('elapsed_s', 'steps_evolved', 'converged', 'H2_offdiag_max', 'H4_offdiag_max',
+                      'initialization', 'initialization_metadata', 'live_state_devices',
+                      'hamiltonian_initialization_device', 'gpu_topology',
+                      'check_operator_finite', 'check_backward_h', 'physical_time_scheme',
+                      'checkpoint_prefetch_slots',
                       'checkpoint_count', 'checkpoint_cpu_bytes', 'checkpoint_gpu_bytes',
                       'checkpoint_dense_bytes', 'checkpoint_compression_ratio', 'checkpoint_formats',
                       'checkpoint_compression', 'compression_device', 'compression_parameters',
                       'compression_queue_size', 'compression_cpu_pending_peak_bytes',
+                      'compression_snapshot_gpu_peak_bytes', 'checkpoint_writer_metrics',
                       'compression_d2d_bytes', 'compression_calibration', 'checkpoint_compression_records',
                       'checkpoint_plan', 'ckpt_step_requested', 'adaptive_checkpoint',
                       'async_checkpoint_d2h', 'checkpoint_d2h', 'checkpoint_d2h_bytes',
                       'checkpoint_pinned_staging_bytes',
                       'pinned_staging_bytes', 'gpu_staging_bytes', 'timing', 'nfe', 'ode_solves', 'transfers',
-                      'solver', 'substeps', 'reverse_max_step', 'replay_steps', 'segment_trajectory_max_bytes',
+                      'solver', 'substeps', 'reverse_max_step', 'reverse_grid_mode',
+                      'replay_steps', 'h_recompute_steps', 'h_recompute_steps_saved',
+                      'checkpoint_boundary_policy', 'reverse_compute_policy', 'segment_trajectory_max_bytes',
                       'segment_slots', 'segment_slots_initial', 'segment_slots_max',
                       'adaptive_scheduling', 'telemetry',
+                      'forward_gpu_ids', 'forward_batch_ranges', 'forward_batch_sizes',
+                      'forward_sampling_owner', 'reverse_operator_gpu_ids',
+                      'reverse_initial_batch_ranges', 'reverse_batch_ranges',
+                      'reverse_batch_sizes', 'reverse_batch_site_ids',
+                      'reverse_h_recompute_gpu_id', 'reverse_h_recompute_gpu_rank',
+                      'reverse_h_gpu_operator_count', 'reverse_h_gpu_handles_operators',
+                      'reverse_h_recompute_short_first_segment', 'reverse_h_recompute_short_latest',
+                      'reverse_h_batch_migrated', 'reverse_migration_decided',
+                      'reverse_operator_rebalance_history', 'reverse_segment_records', 'reverse_scheme',
                       'backward_h_check_passed', 'h_step_roundtrip_max_abs', 'h_step_roundtrip_max_scaled', 'diagnostics')
             row = dict(implementation='original_1111' if original else 'coupled_memory', repeat=rep,
                        wall_s=time.perf_counter() - t0, imbalance=float(out['Imbalance']),
                        **{k: out.get(k) for k in fields}, initial_allocated_bytes=initial_memory,
                        peak_allocated_bytes={str(i): torch.cuda.max_memory_allocated(i) for i in ids})
             row['peak_increment_bytes'] = {str(i): row['peak_allocated_bytes'][str(i)] - initial_memory[str(i)] for i in ids}
+            producer_mean = row['telemetry']['producer']['recompute']['mean_s'] if row.get('telemetry') else 0.0
+            consumer_records = row['telemetry'].get('consumer_gpu_wall_s', []) if row.get('telemetry') else []
+            row['reverse_timing_ratio'] = {
+                'h_recompute_mean_s': float(producer_mean),
+                'consumer_mean_s': float(row['telemetry']['consumer']['mean_s']) if row.get('telemetry') else 0.0,
+                'h_over_consumer_mean': (float(producer_mean) /
+                                         max(float(row['telemetry']['consumer']['mean_s']), 1e-30))
+                                         if row.get('telemetry') else None,
+                'consumer_gpu_mean_s': [float(item['mean_s']) for item in
+                                        row['telemetry'].get('consumer_gpu', [])]
+                                        if row.get('telemetry') else [],
+            }
             rows.append(row)
             del out
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(a).items()}

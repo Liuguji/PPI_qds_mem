@@ -1,0 +1,32 @@
+{
+  "state": "complete",
+  "supervisor_pid": 937368,
+  "started_at": 1790427603.6806085,
+  "plan": [
+    {
+      "n": 25,
+      "name": "n25_4gpu_slots2"
+    },
+    {
+      "n": 36,
+      "name": "n36_4gpu_slots2"
+    }
+  ],
+  "completed": [
+    {
+      "n": 25,
+      "name": "n25_4gpu_slots2",
+      "returncode": 0,
+      "completed_at": 1790428864.953127
+    },
+    {
+      "n": 36,
+      "name": "n36_4gpu_slots2",
+      "returncode": 0,
+      "completed_at": 1790430426.5992343
+    }
+  ],
+  "active": null,
+  "heartbeat_at": 1790430411.5863688,
+  "completed_at": 1790430426.6002297
+}

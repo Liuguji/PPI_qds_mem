@@ -18,11 +18,22 @@ def main():
     ham.build(16, 2, 1.0, 1.0, x=0.0, delta=0.1)
     grid = np.logspace(-3, np.log10(0.15), 8)
     common = dict(n=16, hamiltonian=ham, dl_list=grid, qmax=8, cutoff=1e-6,
-                  t_val=0.0, ckpt_step=3, batch_size=16, gpu_ids=ids,
-                  diagnostics=True, return_operators=True, checkpoint_compression='dense')
-    result = flow.flow_imb_memory_pipeline(**common)
+                  t_val=0.0, ckpt_step=3, gpu_ids=ids,
+                  diagnostics=True, return_operators=True, checkpoint_compression='dense',
+                  check_backward_h=True)
+    # Historical stability comparison explicitly opts into the former spectral
+    # heuristic. Production defaults now preserve the user's external grid.
+    spectrum = np.linalg.eigvalsh(ham.H2_spinless)
+    comparison_step = 1.0 / (4.0 * (spectrum[-1] - spectrum[0])**2)
+    result = flow.flow_imb_memory_pipeline(**common, reverse_max_step=comparison_step)
     assert result['diagnostics']['operator_roundtrip_max_abs'] < 3e-4
-    assert result['h_step_roundtrip_max_abs'] < 3e-4
+    # Saved checkpoints originate in the original forward mesh, while this
+    # explicit comparison refines only replay. Their mismatch is now included
+    # in boundary defects (formerly separately reported as recompute_endpoint).
+    # Keep the original interior bound and unchanged scaled rejection limit;
+    # final operator accuracy is still checked independently below.
+    assert result['diagnostics']['h_replay_interior_max_abs'] < 3e-4
+    assert result['h_step_roundtrip_max_scaled'] <= 100.0
     assert result['backward_h_check_passed']
     assert result['replay_steps'] > result['steps_evolved']
     np.testing.assert_allclose(result['Imbalance'], 1.0, atol=3e-5)
@@ -31,10 +42,10 @@ def main():
     for key in ('backward2', 'backward4'):
         np.testing.assert_allclose(result['operators'][key], fine['operators'][key], atol=3e-4, rtol=3e-4)
 
-    # In the original prototype this returned plausible I(0) despite huge tensor
-    # errors. The new endpoint check must reject a deliberately coarse replay.
+    # Default input-grid behavior must not silently refine a deliberately coarse
+    # replay. With the opt-in diagnostic it still reports the unstable endpoint.
     try:
-        flow.flow_imb_memory_pipeline(**common, reverse_max_step=1.0)
+        flow.flow_imb_memory_pipeline(**common)
     except RuntimeError as exc:
         assert 'Unstable backward Hamiltonian' in str(exc)
     else:

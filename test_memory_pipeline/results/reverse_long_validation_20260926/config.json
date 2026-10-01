@@ -1,0 +1,39 @@
+{
+  "n": 4,
+  "gpu_ids": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "saved_cpu_source": "/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_imb/datas/cpu_0/dim_2/L_2/dis_type_linear/dis_1/J_1/delta_0.1/seed_42/lmax_1000/qmax_10000/cutoff_0.001/20260623_132503.json",
+  "model": {
+    "qmax": 10000,
+    "lmax": 1000.0,
+    "cutoff": 0.001,
+    "L": 2,
+    "dim": 2,
+    "dis": 1.0,
+    "dis_type": "linear",
+    "J": 1.0,
+    "delta": 0.1,
+    "seed": 42
+  },
+  "grid_mode": "exact_saved_positive_log_grid",
+  "grid_points": 17,
+  "grid_sha256": "1ca3dfbfb32371c3170843471e9afd2594cbbbeb7ef1baa76947052061b54411",
+  "t_val": 0.0,
+  "ckpt_step": 2,
+  "initial_slots": 2,
+  "adaptive_scheduling": true,
+  "adaptive_window": 4,
+  "solver": "dopri5",
+  "rtol": 1e-06,
+  "atol": 1e-06,
+  "compression": "auto",
+  "flow_source_sha256": "08f45641a9f9bfa5e1cc387cd0f0994380edffde9cb604e2c8b6639a46ca3e3e",
+  "python": "/root/miniconda3/envs/qds_venv_torch/bin/python",
+  "torch_version": "2.9.1",
+  "started_at": 1790427554.6933184,
+  "cpu_flow_executed": false
+}

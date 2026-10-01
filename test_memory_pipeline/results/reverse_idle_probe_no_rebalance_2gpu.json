@@ -1,0 +1,133 @@
+{
+  "cases": [
+    {
+      "n": 25,
+      "gpu_ids": [
+        0,
+        1
+      ],
+      "slots_requested": 2,
+      "adaptive_scheduling": false,
+      "wall_s": 7.509183928370476,
+      "reverse_wall_s": 4.478814743459225,
+      "d2d_gpu_s": 0.0035603839457035063,
+      "h2d_gpu_s": 0.003139615997672081,
+      "segment_count": 6,
+      "steady_segment_count": 4,
+      "reverse_batch_sizes": [
+        13,
+        12
+      ],
+      "rebalance_history": [],
+      "r_gpu_id": 0,
+      "r_work_s": 0.4420464706420898,
+      "r_between_segments_s": 1.3312000315636396e-05,
+      "r_gap_fraction": 3.0113574765983286e-05,
+      "r_post_h_gap_s": 0.0007249984741210802,
+      "r_checkpoint_host_wait_s": 1.455843448638916e-05,
+      "r_checkpoint_not_ready_count": 0,
+      "r_credit_host_wait_s": 1.1846423149108887e-05,
+      "d2d_submit_host_s": 0.003020770847797394,
+      "remote": [
+        {
+          "gpu_id": 1,
+          "operator_work_s": 0.37812633514404304,
+          "between_segments_s": 0.47011225032061343,
+          "data_wait_s": 0.00044748799875378605,
+          "gap_fraction": 0.5544567691550021
+        }
+      ],
+      "slot_initial": 2,
+      "slot_final": 2,
+      "slot_max": 4,
+      "slot_changes": [],
+      "rebalance_rendezvous": [],
+      "steady_rows": [
+        {
+          "index": 1,
+          "h_gpu_cycle_s": 0.11218841552734375,
+          "r_between_segments_gpu_s": 4.0959999896585945e-06,
+          "r_post_h_gpu_gap_s": 0.00014131450653076527,
+          "checkpoint_ready_before_recompute": true,
+          "checkpoint_prefetch_host_wait_s": 4.179775714874268e-06,
+          "producer_credit_wait_s": 3.4347176551818848e-06,
+          "operator_batch_sizes": [
+            13,
+            12
+          ],
+          "remote_between_s": [
+            0.014252032279968262,
+            0.43073330688476563
+          ],
+          "remote_data_wait_s": [
+            1.0239999741315842e-05,
+            7.98719972372055e-05
+          ]
+        },
+        {
+          "index": 2,
+          "h_gpu_cycle_s": 0.1148590087890625,
+          "r_between_segments_gpu_s": 3.0720001086592673e-06,
+          "r_post_h_gpu_gap_s": 0.0002908134460449102,
+          "checkpoint_ready_before_recompute": true,
+          "checkpoint_prefetch_host_wait_s": 3.248453140258789e-06,
+          "producer_credit_wait_s": 2.868473529815674e-06,
+          "operator_batch_sizes": [
+            13,
+            12
+          ],
+          "remote_between_s": [
+            0.020126720428466797,
+            6.348799914121628e-05
+          ],
+          "remote_data_wait_s": [
+            0.0001812479943037033,
+            1.228800043463707e-05
+          ]
+        },
+        {
+          "index": 3,
+          "h_gpu_cycle_s": 0.10813235473632812,
+          "r_between_segments_gpu_s": 3.0720001086592673e-06,
+          "r_post_h_gpu_gap_s": 0.00011878967285156028,
+          "checkpoint_ready_before_recompute": true,
+          "checkpoint_prefetch_host_wait_s": 4.090368747711182e-06,
+          "producer_credit_wait_s": 2.779066562652588e-06,
+          "operator_batch_sizes": [
+            13,
+            12
+          ],
+          "remote_between_s": [
+            0.01479475212097168,
+            0.015431679725646973
+          ],
+          "remote_data_wait_s": [
+            1.0239999741315842e-05,
+            0.0002703360021114349
+          ]
+        },
+        {
+          "index": 4,
+          "h_gpu_cycle_s": 0.10686669158935547,
+          "r_between_segments_gpu_s": 3.0720001086592673e-06,
+          "r_post_h_gpu_gap_s": 0.00017408084869384444,
+          "checkpoint_ready_before_recompute": true,
+          "checkpoint_prefetch_host_wait_s": 3.039836883544922e-06,
+          "producer_credit_wait_s": 2.7641654014587402e-06,
+          "operator_batch_sizes": [
+            13,
+            12
+          ],
+          "remote_between_s": [
+            0.01425920009613037,
+            0.023883775711059572
+          ],
+          "remote_data_wait_s": [
+            7.372800260782241e-05,
+            8.499199897050858e-05
+          ]
+        }
+      ]
+    }
+  ]
+}

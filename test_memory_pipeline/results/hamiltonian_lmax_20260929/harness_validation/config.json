@@ -1,0 +1,50 @@
+{
+  "n": 4,
+  "t_val": 0.0,
+  "parameter_mode": "saved_case",
+  "parameter_source": "/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_imb/datas/cpu_0/dim_2/L_2/dis_type_random/dis_1/J_1/delta_0.1/seed_42/lmax_1000/qmax_10000/cutoff_0.001/20260623_132503.json",
+  "parameter_reference_n": 4,
+  "saved_cpu_source": "/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_imb/datas/cpu_0/dim_2/L_2/dis_type_random/dis_1/J_1/delta_0.1/seed_42/lmax_1000/qmax_10000/cutoff_0.001/20260623_132503.json",
+  "model": {
+    "qmax": 10000,
+    "lmax": 1000.0,
+    "cutoff": 0.001,
+    "L": 2,
+    "dim": 2,
+    "dis": 1.0,
+    "dis_type": "random",
+    "J": 1.0,
+    "delta": 0.1,
+    "seed": 42
+  },
+  "gpu_ids": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "ckpt_step": 80,
+  "initial_slots": 2,
+  "compression_queue_size": 2,
+  "solver": "dopri5",
+  "rtol": 1e-06,
+  "atol": 1e-06,
+  "grid_mode": "np.logspace(-3, log10(lmax), saved_qmax)",
+  "grid_points": 9,
+  "grid_sha256": "a05bb390a65acc34e1d071c928447b0326acea8c40fe184f0b880684dbec9574",
+  "onsite": [
+    -0.250919762305275,
+    0.9014286128198323,
+    0.4639878836228102,
+    0.1973169683940732
+  ],
+  "onsite_sha256": "96a72b70eed8bc3284eed020d1e8e785db5e275d0597151eee2863be86e5de06",
+  "initialization": "GPU with explicit NumPy-seeded onsite inputs",
+  "validation_only": true,
+  "cpu_flow_executed": false,
+  "limit_overridden_from_saved_case": false,
+  "flow_source_sha256": "64d28993bd1b2175afdcfe13629f60dfd3a354c6ff800cbe97ca80e8dd7318a5",
+  "python": "/root/miniconda3/envs/qds_venv_torch/bin/python",
+  "torch_version": "2.9.1",
+  "started_at": 1790661180.7466455
+}

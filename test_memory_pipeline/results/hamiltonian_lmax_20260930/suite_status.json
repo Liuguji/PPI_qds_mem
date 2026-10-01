@@ -1,0 +1,33 @@
+{
+  "state": "failed",
+  "supervisor_pid": 2468859,
+  "started_at": 1790736883.552178,
+  "completed": [
+    {
+      "name": "harness_validation",
+      "returncode": 0,
+      "completed_at": 1790736929.2944355
+    },
+    {
+      "name": "n25_random_lmax1000",
+      "returncode": 0,
+      "completed_at": 1790737887.6864274
+    },
+    {
+      "name": "n25_random_lmax3000",
+      "returncode": 1,
+      "completed_at": 1790745401.26932
+    }
+  ],
+  "active": null,
+  "sizes": [
+    25,
+    36,
+    49
+  ],
+  "lmax_values": [
+    1000.0,
+    3000.0
+  ],
+  "heartbeat_at": 1790745401.2693274
+}

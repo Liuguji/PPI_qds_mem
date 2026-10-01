@@ -1,0 +1,49 @@
+{
+  "state": "failed",
+  "supervisor_pid": 2224143,
+  "started_at": 1790653149.851604,
+  "plan": [
+    {
+      "name": "n25_forward_1_before",
+      "variant": "before",
+      "n": 25,
+      "full": false
+    },
+    {
+      "name": "n25_forward_2_after",
+      "variant": "after",
+      "n": 25,
+      "full": false
+    },
+    {
+      "name": "n25_forward_3_after",
+      "variant": "after",
+      "n": 25,
+      "full": false
+    },
+    {
+      "name": "n25_forward_4_before",
+      "variant": "before",
+      "n": 25,
+      "full": false
+    },
+    {
+      "name": "n49_full_after",
+      "variant": "after",
+      "n": 49,
+      "full": true
+    }
+  ],
+  "completed": [
+    {
+      "name": "n25_forward_1_before",
+      "variant": "before",
+      "n": 25,
+      "full": false,
+      "returncode": 1,
+      "completed_at": 1790653152.0533388
+    }
+  ],
+  "active": null,
+  "heartbeat_at": 1790653149.8832183
+}

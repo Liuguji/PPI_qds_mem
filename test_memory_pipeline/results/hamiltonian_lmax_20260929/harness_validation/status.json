@@ -1,0 +1,8 @@
+{
+  "state": "failed",
+  "pid": 2243825,
+  "forward": {},
+  "elapsed_s": 0.027443602681159973,
+  "error": "Traceback (most recent call last):\n  File \"/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_memory_pipeline/results/hamiltonian_lmax_20260929/sources/experiment.py\", line 136, in worker\n    torch.cuda.reset_peak_memory_stats(device)\n  File \"/root/miniconda3/envs/qds_venv_torch/lib/python3.10/site-packages/torch/cuda/memory.py\", line 376, in reset_peak_memory_stats\n    return torch._C._cuda_resetPeakMemoryStats(device)\nRuntimeError: Invalid device argument \n",
+  "failed_at": 1790661180.7748253
+}

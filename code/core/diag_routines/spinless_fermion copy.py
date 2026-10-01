@@ -38,7 +38,14 @@ except Exception:
     torch_odeint = None
 
 import os,functools,time,threading,queue
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+
+
+class _FlowOperatorNonFiniteError(RuntimeError):
+    """Raised when H-only adaptive control produces a non-finite operator."""
+
+
 try:
     from psutil import cpu_count  # type: ignore
 except Exception:
@@ -11231,71 +11238,135 @@ def flow_static_int_ckpt_torch(n, hamiltonian, dl_list, qmax, cutoff,
 # Independent CPU-resident checkpoint pipeline (experimental).
 
 
+def _time_evolve_memory_batch_real(o2, o4, h2, h4, t_val):
+    """Physical-time evolution of one GPU's whole real operator batch.
+
+    Retains the legacy truncated dyn_exact formula, including its quadratic
+    cosine convention. H-dependent coefficients are shared across operators;
+    no complex tensors or per-site loops are needed. Consumes o2/o4 in place
+    as the real outputs and allocates only the imaginary batch outputs plus
+    shared O(n**4) coefficients and O(batch*n**3) correction workspace.
+    Returns (O2_real, O4_real, O2_imag, O4_imag).
+    """
+    with torch.no_grad():
+        o2i = torch.zeros_like(o2)
+        if float(t_val) == 0.0:
+            return o2, o4, o2i, torch.zeros_like(o4)
+
+        n = h2.shape[0]
+        energy = torch.diagonal(h2)
+        delta = energy[:, None] - energy[None, :]
+        phase2 = delta * float(t_val)
+        cos2 = torch.cos(phase2)
+        phase4 = (energy.view(n, 1, 1, 1) + energy.view(1, 1, n, 1)
+                  - energy.view(1, n, 1, 1) - energy.view(1, 1, 1, n))
+        phase4.mul_(float(t_val))
+        o4i = o4 * torch.sin(phase4).neg_()
+        o4.mul_(torch.cos(phase4))
+        del phase4
+
+        # -i * interaction_difference * O2_initial * (factor_real+i*factor_imag).
+        # Preserve the legacy degenerate-energy limit, even for i != j.
+        degenerate = delta.abs() < 1e-12
+        denominator = torch.where(degenerate, torch.ones_like(delta), delta) * 2
+        factor_real = torch.where(degenerate, 0.0, (1.0 - cos2) / denominator)
+        factor_imag = torch.where(degenerate, float(t_val) / 2,
+                                  torch.sin(phase2) / denominator)
+        factor_real.fill_diagonal_(0)
+        factor_imag.fill_diagonal_(0)
+        interaction = torch.einsum('iikk->ik', h4)
+        difference = interaction[:, None, :] - interaction[None, :, :]
+        correction = o2.unsqueeze(-1) * (difference * factor_imag.unsqueeze(-1))
+        # Views address O4[b,i,j,k,k] and O4[b,k,k,i,j] without an n**4 scatter.
+        o4.diagonal(dim1=3, dim2=4).add_(correction)
+        o4.diagonal(dim1=1, dim2=2).add_(correction)
+        del correction
+        correction = o2.unsqueeze(-1) * (difference * factor_real.unsqueeze(-1))
+        o4i.diagonal(dim1=3, dim2=4).sub_(correction)
+        o4i.diagonal(dim1=1, dim2=2).sub_(correction)
+        o2.mul_(cos2)
+        return o2, o4, o2i, o4i
+
+
+def _memory_batch_cdw_contribution(o2, o4, site_ids):
+    """Compute this GPU's densities and its contribution to total imbalance.
+
+    Operator rows may have moved between GPUs, so the alternating CDW weight
+    comes from each row's physical site ID, never its local row position.
+    The scalar and small density vector are returned to the H-recompute GPU.
+    """
+    n = o2.shape[-1]
+    idx = torch.arange(n, device=o2.device)
+    occupation = (idx % 2 == 0).to(o2.dtype)
+    pairs = occupation[:, None] * occupation[None, :]
+    pairs.fill_diagonal_(0)
+    density2 = torch.diagonal(o2, dim1=-2, dim2=-1) @ occupation
+    density4 = (
+        o4[:, idx[:, None], idx[:, None], idx[None, :], idx[None, :]]
+        - o4[:, idx[:, None], idx[None, :], idx[None, :], idx[:, None]])
+    density = density2 + (density4 * pairs).sum(dim=(-2, -1))
+    contribution = ((1 - 2 * (site_ids % 2)) * density).sum() * (2.0 / n)
+    return density, contribution
+
+
 def _init_flow_imb_memory_gpu_state(n, hamiltonian, dl_list, qmax, cutoff,
                                     t_val, device):
-    """Validate inputs and create the test-pipeline state on ``device``.
+    """Create the initial H on CUDA, with array input kept for compatibility.
 
-    The persistent flow state (Hamiltonian and all initial operators) is created
-    directly on the selected CUDA device.  The Hamiltonian object supplied by
-    the caller is normally backed by NumPy arrays, so a host representation is
-    still needed for validation and for the first CPU checkpoint; no temporary
-    CPU *Torch* Hamiltonian or operator state is used as the source of the GPU
-    flow state.
-
-    ``grid`` remains a NumPy control array because only scalar interval lengths
-    are passed to the ODE solver.  This avoids keeping a second copy of the
-    complete flow-time grid on the GPU.
+    A parameter mapping builds H directly on the GPU. Existing model objects
+    import their exact arrays/tensors without resampling their disorder. The
+    initial checkpoint is sent through the regular GPU-to-host writer later.
+    The flow grid stays a small CPU control array; no H4 or operator tensor is
+    generated on the host in the parameter-based path.
     """
+    from collections.abc import Mapping
+    from ..memory_pipeline_devices import build_gpu_hamiltonian
+
     if int(n) != n or n < 1:
         raise ValueError('n must be a positive integer')
     n = int(n)
-    grid = np.asarray(dl_list, dtype=np.float64)
-    if grid.ndim != 1 or not len(grid):
-        raise ValueError('dl_list must be a nonempty one-dimensional grid')
-    grid = grid[:int(qmax)]
-    if not np.isfinite(grid).all() or np.any(np.diff(grid) <= 0):
-        raise ValueError('dl_list must be finite and strictly increasing')
+    grid = np.asarray(dl_list, dtype=np.float64)[:int(qmax)]
+    if (grid.ndim != 1 or not len(grid) or not np.isfinite(grid).all()
+            or np.any(np.diff(grid) <= 0)):
+        raise ValueError('dl_list must be finite, nonempty and strictly increasing')
     if not np.isfinite(cutoff) or cutoff < 0 or not np.isfinite(t_val):
         raise ValueError('cutoff must be finite and nonnegative; t_val must be finite')
     if device.type != 'cuda':
         raise ValueError('the memory pipeline initializer requires a CUDA device')
-
-    # These NumPy views/copies are used only for shape/finite checks, spectral
-    # estimates and the CPU checkpoint store.  The live flow tensors below are
-    # allocated directly on the GPU.
-    h2_host = np.asarray(hamiltonian.H2_spinless, dtype=np.float32)
-    h4_host = np.asarray(hamiltonian.H4_spinless, dtype=np.float32)
-    if h2_host.shape != (n, n) or h4_host.shape != (n, n, n, n):
+    if isinstance(hamiltonian, Mapping):
+        H2, H4, metadata = build_gpu_hamiltonian(n, hamiltonian, device)
+    else:
+        values = (hamiltonian.H2_spinless, hamiltonian.H4_spinless)
+        if any(torch.is_complex(v) if isinstance(v, torch.Tensor)
+               else np.iscomplexobj(v) for v in values):
+            raise ValueError('initial Hamiltonian must be real')
+        tensors = []
+        for value in values:
+            if isinstance(value, torch.Tensor):
+                tensor = value.detach().to(device=device, dtype=torch.float32).clone()
+            else:
+                tensor = torch.tensor(np.asarray(value), dtype=torch.float32, device=device)
+            tensors.append(tensor)
+        H2, H4 = tensors
+        metadata = {'source': 'supplied_arrays_or_tensors',
+                    'random_source': 'preserved_input'}
+    if H2.shape != (n, n) or H4.shape != (n,) * 4:
         raise ValueError('Hamiltonian shapes do not match n')
-    if not np.isfinite(h2_host).all() or not np.isfinite(h4_host).all():
+    if not bool(torch.isfinite(H2).all()) or not bool(torch.isfinite(H4).all()):
         raise ValueError('Hamiltonian contains nonfinite values')
+    return dict(n=n, grid=grid, H2=H2, H4=H4, metadata=metadata)
 
-    # Direct device construction: H and the complete operator batch never pass
-    # through a persistent CPU Torch tensor.
-    H2 = torch.tensor(h2_host, dtype=torch.float32, device=device)
-    H4 = torch.tensor(h4_host, dtype=torch.float32, device=device)
-    op2 = torch.zeros((n, n, n), dtype=torch.float32, device=device)
-    site_idx = torch.arange(n, device=device)
-    op2[site_idx, site_idx, site_idx] = 1.0
-    op4 = torch.zeros((n, n, n, n, n), dtype=torch.float32, device=device)
 
-    # CPU checkpoints are a deliberate second representation: they are the
-    # long-lived storage tier, while H2/H4/op2/op4 above are the live GPU state.
-    h2_checkpoint = torch.from_numpy(np.array(h2_host, copy=True))
-    h4_checkpoint = torch.from_numpy(np.array(h4_host, copy=True))
-    spectrum = np.linalg.eigvalsh(h2_host.astype(np.float64, copy=False))
-
-    return {
-        'n': n,
-        'grid': grid,
-        'H2': H2,
-        'H4': H4,
-        'op2': op2,
-        'op4': op4,
-        'h2_checkpoint': h2_checkpoint,
-        'h4_checkpoint': h4_checkpoint,
-        'spectral_span': float(np.ptp(spectrum)),
-    }
+def _make_flow_gpu_batch(n, h2, h4, lo, hi, device):
+    """Create only this GPU's operator rows, plus its exact H replica."""
+    local_h2, local_h4 = h2.to(device), h4.to(device)
+    count = int(hi - lo)
+    op2 = torch.zeros((count, n, n), dtype=torch.float32, device=device)
+    row = torch.arange(count, device=device)
+    site = torch.arange(lo, hi, device=device)
+    op2[row, site, site] = 1.0
+    op4 = torch.zeros((count, n, n, n, n), dtype=torch.float32, device=device)
+    return local_h2, local_h4, op2, op4
 
 
 def flow_imb_memory_pipeline(
@@ -11307,11 +11378,13 @@ def flow_imb_memory_pipeline(
     t_val=0.0,
     method='jit',
     ckpt_step=None,
-    batch_size=None,
     gpu_ids='0,1',
     *,
     rtol=None,
     atol=None,
+    ode_error_control='hamiltonian',
+    check_operator_finite=False,
+    check_backward_h=False,
     prefetch=True,
     async_checkpoint_d2h=True,
     diagnostics=False,
@@ -11335,6 +11408,7 @@ def flow_imb_memory_pipeline(
     flow_grid_size=10000,
     flow_lmin=1e-3,
     h4_cutoff=None,
+    checkpoint_prefetch_slots=4,
     segment_slots=None,
     max_segment_slots=8,
     adaptive_scheduling=True,
@@ -11344,27 +11418,65 @@ def flow_imb_memory_pipeline(
     adaptive_checkpoint=True,
     checkpoint_memory_fraction=0.25,
     checkpoint_memory_budget_bytes=None,
+    progress_callback=None,
 ):
     """Experimental coupled flow with CPU checkpoints; independent of flow_imb.
+
+    A mapping passed as ``hamiltonian`` builds the nearest-neighbour H directly
+    on CUDA (dim, d, J, delta, dis_type, x, seed, optional onsite). Existing
+    array/tensor model objects preserve their exact inputs. Each GPU creates
+    only its local density-operator rows. The small flow grid stays on CPU.
 
     Each adjacent pair in dl_list starts a fresh ODE solve. Forward state is
     (H2, H4, O2_batch, O4_batch), with eta rebuilt at EVERY RHS evaluation.
     Backward state contains H plus real/imaginary operator parts. Recomputed
-    RIGHT endpoints anchor H at the start of EVERY backward micro-interval.
+    or saved RIGHT endpoints anchor H at EVERY backward micro-interval.
+    Saved checkpoint endpoints are never recomputed: each block reconstructs
+    only its interior H values and also consumes the reverse interval leaving
+    its left checkpoint. Final H is reused directly from the sampling owner.
 
-    gpu_ids selects one GPU, or (recompute GPU, joint-flow GPU). The live
-    Hamiltonian/operator state is initialized directly on the joint-flow GPU.
+    gpu_ids selects one or more GPUs. During the forward phase, operator sites
+    are split across all selected GPUs and each replica dynamically evolves its
+    own H+O batch. During the reverse phase, the first selected GPU performs H
+    recomputation and initially keeps its forward operator batch, so it also
+    integrates operators while the H work is light. Every completed segment
+    updates fixed-H and marginal-operator costs for ALL GPUs. A migration needs
+    two agreeing segments and predicted savings above drain/copy/rebuild cost;
+    slow devices can shed rows and receive rows again after recovery. The recompute
+    GPU then broadcasts each reconstructed H trajectory to the active operator
+    GPUs, which integrate their local batches concurrently; no full operator
+    gather is performed before reverse integration.
+    The forward sampling owner returns the final H directly to CPU. Each
+    reverse GPU computes its own site-weighted imbalance contribution, and
+    these scalars are reduced on the H-recompute GPU. Local density vectors
+    are also placed by site ID on that GPU, then the complete Density array
+    is returned directly to CPU. No separate output GPU is needed.
     Checkpoints remain in pageable CPU RAM. H2 stays dense; H4 uses dense,
     flat-index COO, or randomized SVD after an elementwise reconstruction check.
-    auto tries COO then low rank, falling back to dense if size/error checks fail.
+    auto compares COO, low rank and dense by valid encoded payload size.
     compression_device selects cpu, gpu (joint-flow GPU), recompute, or auto.
-    auto prefers GPU COO and calibrates low-rank placement once when needed.
-    async_checkpoint_d2h uses a bounded pinned queue; CPU compression uses one
-    bounded background worker. Prefetch transfers encoded payloads and decodes
-    them on the recompute GPU. Compression never modifies the live forward H.
-    batch_size limits the operators in each ODE solve, not all resident operators.
+    Default auto/gpu placement snapshots H on the sampling owner and evaluates
+    encodings in a bounded background worker/stream. A byte lower bound skips
+    rSVD only when it cannot beat dense/COO; otherwise both codecs are tested.
+    Only the smallest valid candidate is sent to CPU. Explicit other
+    placements and single-codec modes remain available for comparisons.
+    Default async_checkpoint_d2h continuously submits encoded checkpoints to
+    a separate D2H stream; a completion worker copies pinned payloads into
+    pageable CPU RAM and recycles bounded transfer slots. The forward caller
+    only snapshots/enqueues, waiting when snapshot slots are full. Queue wait,
+    occupancy and pageable-copy timings are returned in checkpoint_writer_metrics.
+    Explicit CPU compression uses one bounded background worker.
+    A separate CPU prefetch worker stages pinned
+    payloads and submits H2D ahead of recomputation; decoding stays on the H
+    recompute stream. Compression never modifies the live forward H.
+    Each selected GPU solves its complete local operator batch in one ODE solve.
+    The GPU split itself determines the local batch sizes, so changing the
+    number of GPUs adapts the operator work distribution without a second
+    hard-coded chunking policy.
     Physical-time evolution retains the project's existing truncated dyn_exact
-    formula. method is accepted for call compatibility; contractions use Torch.
+    formula, vectorized over each GPU's local batch with shared coefficients
+    and real/imaginary float outputs. GPUs submit this work concurrently.
+    method is accepted for call compatibility; contractions use Torch.
     diagnostics and return_operators are opt-in to avoid validation/output costs.
     If ``dl_list`` is omitted, a grid containing ``l=0`` followed by a
     logarithmic grid from ``flow_lmin`` to ``flow_lmax`` is generated.
@@ -11376,27 +11488,77 @@ def flow_imb_memory_pipeline(
     reports the actual endpoint and whether the configured upper limit was
     sufficient.  Passing ``dl_list`` preserves the existing explicit-grid
     behavior.
-    Reverse intervals are subdivided and H is re-anchored at every subdivision.
-    reverse_max_step overrides the automatic spacing based on H2's spectral
-    span. Merely reducing the solver's internal step cannot prevent reverse
-    error amplification. Both dopri5 and fixed-step rk4 are available.
+    By default recomputation and reverse solves use exactly the original flow
+    grid intervals; no spectral estimate or automatic subdivision is applied.
+    ``reverse_max_step`` is an explicit, opt-in subdivision for comparisons,
+    and is never chosen automatically. H is re-anchored at each replay point.
+    Both dopri5 and fixed-step rk4 are available.
     replay_max_points bounds each reconstructed segment, including endpoints.
+    checkpoint_prefetch_slots bounds compact encoded checkpoint buffers
+    separately from dense segment_slots (default capacity four, minimum two).
+    Decode, H replay, and local reverse O solves share ONE compute stream and
+    run in that order per block. The R producer thread submits the local ODE
+    directly after H on the same stream; an independent transfer worker submits
+    fixed-device-order D2D, gated by the H-ready event. The producer waits only
+    for O submission before queuing the next H block; the shared stream
+    guarantees completion order without a host wait.
+    Separate completion observers retain buffers and measure events; they do
+    not gate local O submission. Each GPU has an independent FIFO consumer; no regular
+    per-segment all-GPU barrier gates local progress. Dense trajectories may
+    queue on each GPU within the shared in-flight segment/memory limit. A
+    credit is returned only after every consumer has finished that segment.
+    Measured beneficial operator migrations request a common future boundary;
+    only that rendezvous pauses local progression. Source and destination D2D
+    copy streams are separate from all operator compute streams. Prefetch lead
+    starts at one checkpoint and is adjusted from measured host/H2D latency and
+    H-GPU work time, with a conservative encoded-payload VRAM budget.
     segment_slots selects the initial number of in-flight reverse segments;
     when omitted it starts at two.  With adaptive_scheduling enabled, the
-    number is adjusted at segment boundaries using measured producer/consumer
-    times, up to max_segment_slots and the available-memory bound.  Numerical
+    number is adjusted using the full R decode/replay/local-O device interval,
+    remote compute, starvation and credit pressure, up to max_segment_slots
+    and the available-memory bound. An R throughput deficit alone does not
+    justify increasing slots. Numerical
     tolerances and reverse stability limits are never changed by this policy.
+    Operator allocation uses a separate two-segment confirmation; adaptive_window
+    sets its history/forecast scale, not the sampling cadence. Actual per-GPU
+    RHS counts normalize unequal segments. The 1.9:1.7 fixed/marginal ratio is
+    only a prior until observations at different batch sizes identify the fit.
     When ckpt_step is omitted, adaptive_checkpoint uses the replay-point limit
     and an optional CPU-memory budget to choose a safe checkpoint interval.
     checkpoint_memory_budget_bytes overrides the detected available-memory
     estimate; checkpoint_memory_fraction controls the fraction used otherwise.
+    ``ode_error_control='hamiltonian'`` (the default) makes adaptive ODE
+    control read only H2/H4 for every solve.  This keeps the adaptive nodes and
+    RHS count consistent between H-only recomputation and coupled H+operator
+    solves with the same direction, interval, and H anchor.  Operator states
+    are checked for non-finite values only when ``check_operator_finite=True``;
+    this check is disabled by default. ``'joint'`` restores torchdiffeq's
+    default mixed state norm for comparison or recovery runs.  Forward and
+    reverse integrations can still choose different nodes because they start
+    from different anchors and run in opposite directions.
+    ``check_backward_h=False`` skips per-microstep H endpoint comparisons by
+    default, including reductions and their host synchronizations. Set it to
+    True for the scaled endpoint stability check; ``diagnostics`` alone does
+    not enable it. A cross-block endpoint check is deferred until the next
+    block supplies its left reference. Integrated H is never propagated into
+    subsequent solves; with checks off it is discarded immediately.
+    The public wrapper retries the complete run once with ``'joint'`` when a
+    non-finite operator is detected; pass ``retry_joint_on_failure=False`` to
+    disable that recovery.
+    ``progress_callback`` optionally receives host-only progress dictionaries
+    at forward checkpoints and completed reverse segments, without extra
+    CUDA synchronization. Callbacks should enqueue records rather than do I/O.
     """
+    from ..memory_pipeline_devices import detect_gpu_link_topology
+    from ..memory_pipeline_scheduling import ReverseLoadBalancer
     from ..checkpoint_compression import (
         CompressionOptions, CheckpointWriter, decode_checkpoint, tensor_bytes,
     )
 
     if torch is None or torch_odeint is None:
         raise ImportError('flow_imb_memory_pipeline requires torch and torchdiffeq')
+    if progress_callback is not None and not callable(progress_callback):
+        raise ValueError('progress_callback must be callable or None')
     if not torch.cuda.is_available():
         raise RuntimeError('flow_imb_memory_pipeline requires CUDA')
     compression_options = CompressionOptions(
@@ -11405,10 +11567,15 @@ def flow_imb_memory_pipeline(
         oversample=compression_oversample, niter=compression_niter,
         min_savings=compression_min_savings, seed=compression_seed,
     )
-    raw_ids = gpu_ids.split(',') if isinstance(gpu_ids, str) else gpu_ids
+    if isinstance(gpu_ids, str):
+        raw_ids = gpu_ids.split(',')
+    elif isinstance(gpu_ids, (int, np.integer)):
+        raw_ids = (gpu_ids,)
+    else:
+        raw_ids = gpu_ids
     ids = tuple(int(i) for i in raw_ids)
-    if len(ids) not in (1, 2) or len(set(ids)) != len(ids):
-        raise ValueError('gpu_ids must contain one or two distinct GPU indices')
+    if len(ids) < 1 or len(set(ids)) != len(ids):
+        raise ValueError('gpu_ids must contain at least one distinct GPU index')
     if any(i < 0 or i >= torch.cuda.device_count() for i in ids):
         raise ValueError('gpu_ids contains an unavailable GPU')
     if int(n) != n or n < 1:
@@ -11456,11 +11623,10 @@ def flow_imb_memory_pipeline(
     flow_lmax_requested = float(flow_lmax) if generated_grid else float(grid[-1])
     flow_lmax_used = float(grid[-1])
     stop_on_h4 = h4_cutoff is not None
-    batch_size = n if batch_size is None else int(batch_size)
     ckpt_step_requested = ckpt_step
     ckpt_step = max(1, min(40, int(np.sqrt(len(grid))))) if ckpt_step is None else int(ckpt_step)
-    if batch_size < 1 or ckpt_step < 1:
-        raise ValueError('batch_size and ckpt_step must be positive')
+    if ckpt_step < 1:
+        raise ValueError('ckpt_step must be positive')
     solver = str(solver).lower()
     if solver not in ('rk4', 'dopri5'):
         raise ValueError("solver must be 'rk4' or 'dopri5'")
@@ -11470,14 +11636,27 @@ def flow_imb_memory_pipeline(
     if int(replay_max_points) != replay_max_points or replay_max_points < 2:
         raise ValueError('replay_max_points must be an integer >= 2')
     replay_max_points = int(replay_max_points)
-    batch_size = min(batch_size, n)
     rtol = float(os.environ.get('PYFLOW_ODE_RTOL', '1e-6') if rtol is None else rtol)
     atol = float(os.environ.get('PYFLOW_ODE_ATOL', '1e-6') if atol is None else atol)
     if not (np.isfinite(rtol) and np.isfinite(atol) and rtol > 0 and atol > 0):
         raise ValueError('rtol and atol must be finite and positive')
+    ode_error_control = str(ode_error_control).lower()
+    if ode_error_control not in ('hamiltonian', 'joint'):
+        raise ValueError("ode_error_control must be 'hamiltonian' or 'joint'")
+    if not isinstance(check_operator_finite, (bool, np.bool_)):
+        raise ValueError('check_operator_finite must be boolean')
+    check_operator_finite = bool(check_operator_finite)
+    if not isinstance(check_backward_h, (bool, np.bool_)):
+        raise ValueError('check_backward_h must be boolean')
+    check_backward_h = bool(check_backward_h)
     if reverse_max_step is not None and (not np.isfinite(reverse_max_step) or reverse_max_step <= 0):
         raise ValueError('reverse_max_step must be finite and positive')
     initial_segment_slots = 2 if segment_slots is None else int(segment_slots)
+    if (isinstance(checkpoint_prefetch_slots, bool)
+            or int(checkpoint_prefetch_slots) != checkpoint_prefetch_slots
+            or checkpoint_prefetch_slots < 2):
+        raise ValueError('checkpoint_prefetch_slots must be an integer >= 2')
+    checkpoint_prefetch_slots = int(checkpoint_prefetch_slots)
     max_segment_slots = int(max_segment_slots)
     adaptive_window = int(adaptive_window)
     if initial_segment_slots < 1 or max_segment_slots < 1:
@@ -11501,44 +11680,56 @@ def flow_imb_memory_pipeline(
         checkpoint_memory_budget_bytes = int(checkpoint_memory_budget_bytes)
 
     device_h = torch.device(f'cuda:{ids[0]}')
-    device_n = torch.device(f'cuda:{ids[-1]}')
-    devices = tuple(dict.fromkeys((device_h, device_n)))
-    for dev in devices:
-        torch.cuda.synchronize(dev)
+    torch.cuda.synchronize(device_h)
     started = time.perf_counter()
+    gpu_topology = detect_gpu_link_topology(ids)
     nfe = dict(forward_joint=0, recompute_h=0, backward_joint=0)
     solves = dict(forward_joint=0, recompute_h=0, backward_joint=0)
     ex_h, no_h = _ex_helper_torch(n, device_h), _no_helper_torch(n, device_h)
-    ex_n, no_n = ex_h.to(device_n), no_h.to(device_n)
+    # There is no useful operator batch for more GPUs than sites.  Only launch
+    # forward/reverse operator workers for GPUs that receive a non-empty batch;
+    # the remaining selected IDs are validated but do not get an output role.
+    forward_ids = ids[:min(len(ids), n)]
+    forward_devices = tuple(torch.device(f'cuda:{i}') for i in forward_ids)
+    forward_masks = tuple((_ex_helper_torch(n, dev), _no_helper_torch(n, dev))
+                          for dev in forward_devices)
+    # Reverse roles are different from forward roles.  The first selected GPU
+    # performs H recomputation, while all selected GPUs initially retain their
+    # forward operator batches.  This lets the H GPU also integrate operators
+    # when a recomputed segment is short.  The first completed reverse segment
+    # can migrate part of that batch if telemetry shows that H recomputation
+    # plus local operator work is the bottleneck.
+    reverse_ids = forward_ids
+    reverse_devices = tuple(torch.device(f'cuda:{i}') for i in reverse_ids)
+    reverse_masks = tuple((_ex_helper_torch(n, dev), _no_helper_torch(n, dev))
+                          for dev in reverse_devices)
+    devices = tuple(dict.fromkeys((device_h, *forward_devices, *reverse_devices)))
 
     # Initialize the live Hamiltonian/operator state directly on the selected
     # GPU.  Only the deliberate CPU checkpoint representation is created on the
     # host; no CPU Torch state is used as an intermediate flow state.
     init_state = _init_flow_imb_memory_gpu_state(
-        n, hamiltonian, grid, len(grid), cutoff, t_val, device_n)
+        n, hamiltonian, grid, len(grid), cutoff, t_val, device_h)
     grid = init_state['grid']
-    H2, H4 = init_state['H2'], init_state['H4']
-    op2, op4 = init_state['op2'], init_state['op4']
-    h2_checkpoint = init_state['h2_checkpoint']
-    h4_checkpoint = init_state['h4_checkpoint']
-    spectral_span = init_state['spectral_span']
-    # Near the diagonal, quartic flow modes can decay at rates up to
-    # (2 * spectral_span(H2))**2. Limit their estimated inverse amplification
-    # to exp(1) between H anchors; the measured inverse defect is checked below.
-    if reverse_max_step is None:
-        reverse_max_step = 1.0 / max(4.0 * spectral_span**2, 1e-12)
-    reverse_max_step = float(reverse_max_step)
+    initial_h2, initial_h4 = init_state['H2'], init_state['H4']
+    initialization_metadata = init_state['metadata']
+    # Preserve the user's original external grid in all three solve phases.
+    # Keep only an explicit subdivision override for numerical comparisons.
+    if reverse_max_step is not None:
+        reverse_max_step = float(reverse_max_step)
 
     # Choose a safe automatic checkpoint interval before the forward solve.
     # The choice uses hard replay/memory bounds only; measured reverse timings
     # are collected later and reported for the next invocation.  This avoids
     # changing the checkpoint index space after a reverse segment has started.
     dense_checkpoint_bytes = (n**2 + n**4) * 4
-    plan_intervals = [max(1, int(np.ceil((grid[k + 1] - grid[k]) /
-                                         reverse_max_step)))
+    plan_intervals = [1 if reverse_max_step is None else
+                      max(1, int(np.ceil((grid[k + 1] - grid[k]) / reverse_max_step)))
                       for k in range(len(grid) - 1)]
     replay_safe_step = max(1, len(plan_intervals))
-    if plan_intervals:
+    if reverse_max_step is None:
+        replay_safe_step = max(1, min(len(plan_intervals), replay_max_points - 1))
+    elif plan_intervals:
         # Check candidate checkpoint widths at the actual schedule boundaries
         # (0, m, 2m, ...), including the shortened final segment.  Checking
         # every possible start would be unnecessarily conservative because a
@@ -11600,7 +11791,7 @@ def flow_imb_memory_pipeline(
             estimated_count * dense_checkpoint_bytes <= memory_budget_requested)
     checkpoint_plan['selected_step'] = int(ckpt_step)
 
-    def _operator_rhs(eta2, eta4, o2, o4):
+    def _operator_rhs(eta2, eta4, o2, o4, no):
         d2 = torch.matmul(eta2, o2) - torch.matmul(o2, eta2)
         d4 = torch.einsum('abcd,sdf->sabcf', eta4, o2)
         d4 -= torch.einsum('abcd,sec->sabed', eta4, o2)
@@ -11610,7 +11801,7 @@ def flow_imb_memory_pipeline(
         d4 += torch.einsum('sabcd,ec->sabed', o4, eta2)
         d4 -= torch.einsum('sabcd,bf->safcd', o4, eta2)
         d4 += torch.einsum('sabcd,ea->sebcd', o4, eta2)
-        return d2, d4 * no_n.reshape(1, n, n, n, n)
+        return d2, d4 * no.reshape(1, n, n, n, n)
 
     def _h_rhs(h2, h4, ex, no):
         eta2, eta4 = _build_eta_torch(h2, h4, ex, no)
@@ -11618,20 +11809,26 @@ def flow_imb_memory_pipeline(
         dh4 = _con42_torch(eta4, h2, no) + _con24_torch(eta2, h4, no)
         return eta2, eta4, dh2, dh4
 
-    def _forward_rhs(t, state):
-        nfe['forward_joint'] += 1
-        h2, h4, o2, o4 = state
-        eta2, eta4, dh2, dh4 = _h_rhs(h2, h4, ex_n, no_n)
-        return (dh2, dh4, *_operator_rhs(eta2, eta4, o2, o4))
+    def _forward_rhs_factory(ex, no):
+        def rhs(t, state):
+            nfe['forward_joint'] += 1
+            h2, h4, o2, o4 = state
+            eta2, eta4, dh2, dh4 = _h_rhs(h2, h4, ex, no)
+            return (dh2, dh4, *_operator_rhs(eta2, eta4, o2, o4, no))
+        return rhs
 
-    def _backward_rhs(s, state):
-        nfe['backward_joint'] += 1
-        h2, h4, o2r, o4r, o2i, o4i = state
-        eta2, eta4, dh2, dh4 = _h_rhs(h2, h4, ex_n, no_n)
-        # s = l_right - l increases; both H and O derivatives change sign.
-        dr = _operator_rhs(eta2, eta4, o2r, o4r)
-        di = _operator_rhs(eta2, eta4, o2i, o4i)
-        return tuple(-v for v in (dh2, dh4, *dr, *di))
+    def _backward_rhs_factory(ex, no):
+        def rhs(s, state):
+            nfe['backward_joint'] += 1
+            rhs.calls += 1  # One RHS closure per GPU; no cross-thread deltas.
+            h2, h4, o2r, o4r, o2i, o4i = state
+            eta2, eta4, dh2, dh4 = _h_rhs(h2, h4, ex, no)
+            # s = l_right - l increases; both H and O derivatives change sign.
+            dr = _operator_rhs(eta2, eta4, o2r, o4r, no)
+            di = _operator_rhs(eta2, eta4, o2i, o4i, no)
+            return tuple(-v for v in (dh2, dh4, *dr, *di))
+        rhs.calls = 0
+        return rhs
 
     stop = threading.Event()
 
@@ -11641,6 +11838,13 @@ def flow_imb_memory_pipeline(
         nfe['recompute_h'] += 1
         return _h_rhs(*state, ex_h, no_h)[2:]
 
+    def _hamiltonian_norm(state):
+        """RMS norm for adaptive control using only the Hamiltonian state."""
+        h2, h4 = state[:2]
+        h2_norm = h2.reshape(-1).pow(2).mean().sqrt()
+        h4_norm = h4.reshape(-1).pow(2).mean().sqrt()
+        return torch.maximum(h2_norm, h4_norm)
+
     def _solve(rhs, state, delta, counter):
         solves[counter] += 1
         # Autonomous equations: local time avoids loss of precision at large l.
@@ -11649,33 +11853,85 @@ def flow_imb_memory_pipeline(
             options = {'step_size': abs(delta) / substeps}
         else:
             options = {'max_num_steps': 10000, 'step_t': times[1:]}
+            if ode_error_control == 'hamiltonian':
+                # torchdiffeq adapts this tuple-state norm internally after
+                # flattening/unflattening the user supplied ODE state.
+                options['norm'] = _hamiltonian_norm
         with torch.no_grad():
             solution = torch_odeint(rhs, state, times, rtol=rtol, atol=atol,
                                    method=solver, options=options)
         # Clone the endpoint so the two-time-point solver output is not retained.
-        return tuple(v[-1].detach().clone() for v in solution)
+        result = tuple(v[-1].detach().clone() for v in solution)
+        if check_operator_finite and len(result) > 2:
+            if not all(bool(torch.isfinite(value).all()) for value in result[2:]):
+                raise _FlowOperatorNonFiniteError(
+                    'Nonfinite operator state detected after ODE solve; '
+                    "retrying with ode_error_control='joint' or reduce the flow/reverse step")
+        return result
 
-    def _offdiag(h2, h4):
+    def _offdiag(h2, h4, ex):
         values = (float((h2 - torch.diag(torch.diag(h2))).abs().max()),
-                  float((h4.reshape(-1) * (1 - ex_n)).abs().max()))
+                  float((h4.reshape(-1) * (1 - ex)).abs().max()))
         if not np.isfinite(values).all():
             raise RuntimeError('Nonfinite forward Hamiltonian; refine the grid or solver settings')
         return values
 
+    # Forward scheme A: split operator sites across all selected GPUs.  Each
+    # replica owns a private H and evolves H+O dynamically.  H is independent
+    # of O, so replicas starting from the same H are mathematically identical;
+    # only the selected sampling owner writes checkpoints.
+    gpu_count = len(forward_devices)
+    base_batch, remainder = divmod(n, gpu_count)
+    forward_ranges = []
+    cursor = 0
+    for rank in range(gpu_count):
+        width = base_batch + (1 if rank < remainder else 0)
+        forward_ranges.append((cursor, cursor + width))
+        cursor += width
+    widths = [hi - lo for lo, hi in forward_ranges]
+    min_width = min(widths, default=0)
+    owner_candidates = [rank for rank, width in enumerate(widths)
+                        if width == min_width]
+    if len(set(widths)) == 1:
+        # Equal batches use the smallest physical GPU ID, independent of the
+        # order in which the caller supplied ``gpu_ids``.
+        owner_rank = min(range(gpu_count),
+                         key=lambda rank: int(forward_devices[rank].index))
+    else:
+        # Unequal batches use a least-loaded GPU; ties are deterministic.
+        owner_rank = min(owner_candidates,
+                         key=lambda rank: int(forward_devices[rank].index))
+    forward_owner_device = forward_devices[owner_rank]
+    forward_states = []
+    for rank, dev in enumerate(forward_devices):
+        lo, hi = forward_ranges[rank]
+        # Replicate the same initial H, but create operator rows locally.
+        # Never allocate a full all-site operator tensor on an intermediate GPU.
+        local_h2, local_h4, local_o2, local_o4 = _make_flow_gpu_batch(
+            n, initial_h2, initial_h4, lo, hi, dev)
+        forward_states.append([local_h2, local_h4, local_o2, local_o4])
+    forward_rhs = tuple(_forward_rhs_factory(*forward_masks[rank])
+                        for rank in range(gpu_count))
+
     async_checkpoint_d2h = bool(async_checkpoint_d2h)
     with CheckpointWriter(
-        compression_options, device_n, device_h, placement=compression_device,
+        compression_options, forward_owner_device, device_h, placement=compression_device,
         asynchronous=async_checkpoint_d2h, queue_size=compression_queue_size,
     ) as checkpoint_writer:
-        checkpoint_writer.add_initial(h2_checkpoint, h4_checkpoint)
-        del h2_checkpoint, h4_checkpoint, init_state
-        # Joint forward flow: all minibatches start with the SAME H(l_k). Only after
-        # they finish is H advanced to l_{k+1}; the first batch defines checkpoints.
-        print(f'[memory joint] forward={device_n}, recompute={device_h}, batch={batch_size}')
+        checkpoint_writer.add(0, *forward_states[owner_rank][:2])
+        del initial_h2, initial_h4, init_state
+        # Each GPU carries its own evolving H replica. Only the designated
+        # sampling owner writes checkpoints; no per-interval H broadcast.
+        print(f'[memory joint] forward={list(forward_devices)}, owner={forward_owner_device}, '
+              f'recompute={device_h}, reverse={list(reverse_devices)}, '
+              f'batches={[hi - lo for lo, hi in forward_ranges]}')
         fwd_started = time.perf_counter()
-        off2, off4 = _offdiag(H2, H4)
+        owner_h2, owner_h4 = forward_states[owner_rank][:2]
+        off2, off4 = _offdiag(owner_h2, owner_h4, forward_masks[owner_rank][0])
         final_step = 0
-        for k in range(len(grid) - 1):
+        with ThreadPoolExecutor(max_workers=gpu_count,
+                                thread_name_prefix='forward-flow') as forward_pool:
+          for k in range(len(grid) - 1):
             # Match branch-0's stopping convention: the flow grid terminates when
             # the quadratic Hamiltonian is diagonal.  H4 is diagnostic by
             # default; supplying h4_cutoff opts into a joint H2/H4 criterion.
@@ -11683,24 +11939,31 @@ def flow_imb_memory_pipeline(
             h4_ok = h4_cutoff is None or off4 <= h4_cutoff
             if h2_ok and h4_ok:
                 break
-            next_h = None
-            for lo in range(0, n, batch_size):
-                hi = min(lo + batch_size, n)
-                result = _solve(_forward_rhs, (H2, H4, op2[lo:hi], op4[lo:hi]),
-                                float(grid[k + 1] - grid[k]), 'forward_joint')
-                if next_h is None:
-                    next_h = result[:2]
-                op2[lo:hi], op4[lo:hi] = result[2:]
-            H2, H4 = next_h
-            del result, next_h
+            delta = float(grid[k + 1] - grid[k])
+            def _solve_forward(item):
+                rank, state = item
+                # The complete local site batch is integrated together once for
+                # this interval.  The GPU partition, rather than a second fixed
+                # chunk-size parameter, controls the amount of operator work.
+                return rank, _solve(forward_rhs[rank], tuple(state), delta,
+                                    'forward_joint')
+            solved = list(forward_pool.map(_solve_forward,
+                                           enumerate(forward_states)))
+            for rank, result in solved:
+                forward_states[rank] = list(result)
+            owner_h2, owner_h4 = forward_states[owner_rank][:2]
             final_step = k + 1
             if final_step % ckpt_step == 0:
-                checkpoint_writer.add(final_step, H2, H4)
-            off2, off4 = _offdiag(H2, H4)
+                checkpoint_writer.add(final_step, owner_h2, owner_h4)
+            off2, off4 = _offdiag(owner_h2, owner_h4, forward_masks[owner_rank][0])
+            if progress_callback is not None and final_step % ckpt_step == 0:
+                progress_callback(dict(phase='forward', step=final_step,
+                    flow_time=float(grid[final_step]), h2_offdiag_max=off2,
+                    elapsed_s=time.perf_counter() - started))
         if final_step and final_step % ckpt_step:
-            checkpoint_writer.add(final_step, H2, H4)
+            checkpoint_writer.add(final_step, owner_h2, owner_h4)
         checkpoints = checkpoint_writer.finish()
-        torch.cuda.synchronize(device_n)
+        torch.cuda.synchronize(forward_owner_device)
         forward_s = time.perf_counter() - fwd_started
         h2_converged = bool(off2 <= cutoff)
         # Without an explicit H4 threshold there is no H4 convergence claim;
@@ -11717,31 +11980,58 @@ def flow_imb_memory_pipeline(
         print(f'[memory joint] steps={final_step}, H2_offdiag={off2:.3e}, '
               f'H4_offdiag={off4:.3e}, converged={converged}, '
               f'reason={flow_termination_reason}')
+        if progress_callback is not None:
+            progress_callback(dict(phase='forward_complete', step=final_step,
+                flow_time=float(grid[final_step]), h2_offdiag_max=off2,
+                converged=converged, elapsed_s=time.perf_counter() - started))
     checkpoint_d2h_bytes = checkpoint_writer.d2h_bytes
     checkpoint_d2h_events = checkpoint_writer.events
     checkpoint_staging_bytes = checkpoint_writer.pinned_peak_bytes
-    forward_ops = (op2.cpu().numpy(), op4.cpu().numpy()) if return_operators else None
+    # The sampling owner keeps final H for its direct CPU return. Operator
+    # batches remain on their own GPUs; no output-only GPU copy is needed.
+    H2, H4 = forward_states[owner_rank][:2]
+    # Capture the flow-only operator trajectory before physical-time evolution.
+    forward_ops = (
+        np.concatenate([state[2].cpu().numpy() for state in forward_states], axis=0),
+        np.concatenate([state[3].cpu().numpy() for state in forward_states], axis=0),
+    ) if return_operators else None
 
-    # Preserve the established physical-time approximation. The backward ODE
-    # uses real tensors for both parts; it never discards the imaginary state.
+    # Share H-dependent coefficients across the complete local batch. Each
+    # worker submits only to its own GPU; full operators never move here.
     evo_started = time.perf_counter()
-    op2i, op4i = torch.zeros_like(op2), torch.zeros_like(op4)
-    if float(t_val) != 0.0:
-        for site in range(n):
-            e2, e4 = _time_evolve_n2_n4_torch(op2[site], op4[site], H2, H4, float(t_val), n)
-            op2[site], op4[site] = e2.real, e4.real
-            op2i[site], op4i[site] = e2.imag, e4.imag
-            del e2, e4
-    torch.cuda.synchronize(device_n)
-    time_evo_s = time.perf_counter() - evo_started
+    def _evolve_physical_batch(rank):
+        dev = forward_devices[rank]
+        local_h2, local_h4, local_o2, local_o4 = forward_states[rank]
+        with torch.cuda.device(dev):
+            result = _time_evolve_memory_batch_real(
+                local_o2, local_o4, local_h2, local_h4, float(t_val))
+            torch.cuda.current_stream(dev).synchronize()
+        return list(result)
 
-    # A worker recomputes on device_h while the main thread integrates on
-    # device_n.  The active in-flight limit starts conservatively and can be
-    # changed at segment boundaries by the runtime controller below.
-    # The telemetry collected in this section is observational in the current
-    # implementation.  It is intentionally independent of the scheduling
-    # choices so the next adaptive controller can be calibrated without
-    # changing numerical results.
+    with ThreadPoolExecutor(max_workers=gpu_count,
+                            thread_name_prefix='physical-time') as physical_pool:
+        forward_operator_states = list(physical_pool.map(
+            _evolve_physical_batch, range(gpu_count)))
+    time_evo_s = time.perf_counter() - evo_started
+    # Keep the forward placement initially.  ``operator_site_ids`` is
+    # explicit because a later adaptive migration may append non-contiguous
+    # sites to a GPU; tensor row position is never used as the physical site
+    # identity.
+    reverse_ranges = list(forward_ranges)
+    operator_states = forward_operator_states
+    operator_site_ids = [
+        torch.arange(lo, hi, device=reverse_devices[rank], dtype=torch.long)
+        for rank, (lo, hi) in enumerate(reverse_ranges)
+    ]
+    operator_redistribution_bytes = 0
+    for dev in reverse_devices:
+        torch.cuda.synchronize(dev)
+    del forward_operator_states
+    del forward_states, forward_rhs
+
+    # A worker recomputes on device_h while reverse consumers integrate their
+    # local operator batches. Compact checkpoint prefetch has its own slots;
+    # large dense reconstructed segments keep a separate VRAM-bounded limit.
     telemetry_lock = threading.Lock()
     telemetry = {
         'producer_records': [], 'consumer_records': [],
@@ -11760,11 +12050,32 @@ def flow_imb_memory_pipeline(
                 records.append(record)
             telemetry[f'{kind}_done'] += 1
 
-    segments = list(range(len(checkpoints) - 2, -1, -1))
-    replay_counts = [max(1, int(np.ceil((grid[k + 1] - grid[k]) / reverse_max_step)))
-                     for k in range(final_step)]
-    max_segment_points = max((1 + sum(replay_counts[checkpoints[i].step:checkpoints[i + 1].step])
-                              for i in segments), default=0)
+    replay_counts = plan_intervals[:final_step]
+    # Index every external replay endpoint once. Checkpoints are reusable H
+    # anchors, not endpoints that must be recomputed from the previous one.
+    replay_grid = [float(grid[0])]
+    checkpoint_mesh = [0]
+    for k, count in enumerate(replay_counts):
+        local_times = (grid[k:k + 2] if count == 1 else
+                       np.linspace(grid[k], grid[k + 1], count + 1))
+        replay_grid.extend(float(value) for value in local_times[1:])
+        checkpoint_mesh.append(len(replay_grid) - 1)
+    segment_plans = []
+    for checkpoint_idx in range(len(checkpoints) - 2, -1, -1):
+        start = checkpoint_mesh[checkpoints[checkpoint_idx].step]
+        end = checkpoint_mesh[checkpoints[checkpoint_idx + 1].step]
+        first = checkpoint_idx == len(checkpoints) - 2
+        reverse_left = max(0, start - 1)
+        reverse_right = end if first else end - 1
+        # H0 is not a right anchor. A final zero-work segment is needed only
+        # to finish an explicitly requested deferred H endpoint diagnostic.
+        if reverse_right == reverse_left and not check_backward_h:
+            continue
+        segment_plans.append(dict(checkpoint_idx=checkpoint_idx, start=start, end=end,
+                                  reverse_left=reverse_left, reverse_right=reverse_right,
+                                  first=first, points=end - start + int(first)))
+    segments = [plan['checkpoint_idx'] for plan in segment_plans]
+    max_segment_points = max((plan['points'] for plan in segment_plans), default=0)
     if max_segment_points > replay_max_points:
         raise ValueError(
             f'Reconstructed segment needs {max_segment_points} points, exceeding '
@@ -11781,15 +12092,28 @@ def flow_imb_memory_pipeline(
     try:
         with torch.cuda.device(device_h):
             free_h, _ = torch.cuda.mem_get_info(device_h)
-        with torch.cuda.device(device_n):
-            free_n, _ = torch.cuda.mem_get_info(device_n)
-        memory_budget = int(min(free_h, free_n) * adaptive_memory_fraction)
+        free_by_device = [free_h]
+        for dev in reverse_devices:
+            if dev != device_h:
+                free_dev, _ = torch.cuda.mem_get_info(dev)
+                free_by_device.append(free_dev)
+        memory_budget = int(min(free_by_device) * adaptive_memory_fraction)
         memory_slot_limit = max(1, memory_budget // estimated_slot_bytes)
     except Exception:
         memory_budget = 0
         memory_slot_limit = max_segment_slots
     effective_max_slots = max(1, min(max_segment_slots, int(memory_slot_limit)))
     initial_segment_slots = min(initial_segment_slots, effective_max_slots)
+    # Compact encoded payload slots do not imply additional dense segments.
+    # Cap this separate allocation by a small fraction of the measured budget.
+    checkpoint_slot_limit = (max(2, int(memory_budget * .05) // max_checkpoint_bytes)
+                             if memory_budget else checkpoint_prefetch_slots)
+    if prefetch and segments and memory_budget and 2 * max_checkpoint_bytes > memory_budget:
+        raise ValueError('Available GPU budget cannot hold the required two checkpoint prefetch slots')
+    checkpoint_slot_count = max(2, min(checkpoint_prefetch_slots, checkpoint_slot_limit))
+    prefetch_state = {'ahead': min(1, checkpoint_slot_count - 1),
+                      'lead_s_ema': None, 'changes': []}
+    checkpoint_stage_times = {}
     slot_state = {
         'active': int(initial_segment_slots),
         'initial': int(initial_segment_slots),
@@ -11798,12 +12122,24 @@ def flow_imb_memory_pipeline(
         'estimated_slot_bytes': int(estimated_slot_bytes),
         'changes': [],
     }
-    work_queue = queue.Queue(maxsize=max(1, initial_segment_slots - 1))
+    # The event inbox must never block completion/error notifications behind
+    # a full segment queue. Actual GPU allocations are bounded by slot credits.
+    work_queue = queue.Queue()
+    device_queues = [queue.Queue() for _ in reverse_devices]
+    completion_queues = [queue.Queue() for _ in reverse_devices]
+    transfer_queue = queue.Queue()
+    scheduling_condition = threading.Condition()
+    scheduling_progress = {'started': -1, 'pause_after': None}
+    completed_by_rank = [-1] * len(reverse_devices)
+    resident_segments = [0] * len(reverse_devices)
+    peak_resident_segments = [0] * len(reverse_devices)
+    peak_inflight_count = 0
+    rebalance_rendezvous = []
     inflight_condition = threading.Condition()
     inflight_count = 0
 
     def _acquire_segment_slot():
-        nonlocal inflight_count
+        nonlocal inflight_count, peak_inflight_count
         wait_started = time.perf_counter()
         with inflight_condition:
             while inflight_count >= slot_state['active'] and not stop.is_set():
@@ -11811,6 +12147,7 @@ def flow_imb_memory_pipeline(
             if stop.is_set():
                 return False, time.perf_counter() - wait_started
             inflight_count += 1
+            peak_inflight_count = max(peak_inflight_count, inflight_count)
         return True, time.perf_counter() - wait_started
 
     def _release_segment_slot():
@@ -11827,18 +12164,16 @@ def flow_imb_memory_pipeline(
         with inflight_condition:
             slot_state['active'] = new_value
             inflight_condition.notify_all()
-        # Queue capacity is changed under Queue's condition.  Existing items
-        # are never discarded; a smaller capacity simply makes future puts
-        # wait until the consumer drains enough entries.
-        with work_queue.not_full:
-            work_queue.maxsize = max(1, new_value - 1)
-            work_queue.not_full.notify_all()
+        # Existing packets remain valid after shrink; new production waits
+        # for credits. Control/completion messages are always deliverable.
         slot_state['changes'].append({
             'old': int(old_value), 'new': int(new_value),
             'reason': str(reason), 'measured': dict(measured),
             'segment_consumed': int(telemetry['consumer_done']),
         })
         return True
+
+    slot_policy_history = []
 
     def _maybe_adjust_slots():
         if not adaptive_scheduling or not prefetch:
@@ -11847,34 +12182,96 @@ def flow_imb_memory_pipeline(
         if len(records) < adaptive_window or len(records) % adaptive_window:
             return
         recent = records[-adaptive_window:]
-        producer_times = np.asarray([r['producer_wall_s'] for r in recent], dtype=np.float64)
-        consumer_times = np.asarray([r['consumer_wall_s'] for r in recent], dtype=np.float64)
-        producer_mean = float(producer_times.mean())
-        consumer_mean = float(consumer_times.mean())
-        measured = dict(producer_mean_s=producer_mean, consumer_mean_s=consumer_mean,
-                        producer_p95_s=float(np.percentile(producer_times, 95)),
-                        consumer_p95_s=float(np.percentile(consumer_times, 95)))
+        h_rank = reverse_devices.index(device_h)
+        remote = [rank for rank in range(len(reverse_devices)) if rank != h_rank]
+        if not remote:
+            return  # There is no remote consumer whose jitter needs buffering.
+        # R produces one trajectory per FULL decode/replay/local-O cycle.
+        # H-only submission time is not its sustainable production period.
+        r_times = np.asarray([r['h_gpu_cycle_s'] for r in recent])
+        other_times = np.asarray([max(r['consumer_gpu_compute_s'][g] for g in remote)
+                                  for r in recent])
+        starvation = float(np.mean([max(
+            r['consumer_gpu_between_segments_gpu_s'][g] + r['consumer_gpu_data_wait_s'][g]
+            for g in remote) for r in recent]))
+        credit_wait = float(np.mean([r['producer_credit_wait_s'] for r in recent]))
+        r_mean, other_mean = float(r_times.mean()), float(other_times.mean())
+        measured = dict(r_cycle_mean_s=r_mean, remote_compute_mean_s=other_mean,
+                        r_cycle_p95_s=float(np.percentile(r_times, 95)),
+                        remote_compute_p95_s=float(np.percentile(other_times, 95)),
+                        remote_starvation_mean_s=starvation,
+                        producer_credit_wait_mean_s=credit_wait)
         current = slot_state['active']
-        if producer_mean < consumer_mean * (1.0 - adaptive_hysteresis):
-            _set_active_slots(current + 1, 'producer_faster', measured)
-        elif consumer_mean < producer_mean * (1.0 - adaptive_hysteresis):
-            _set_active_slots(current - 1, 'consumer_faster', measured)
-    transfer_stats = dict(h2d_bytes=0, d2d_bytes=0, d2h_bytes=checkpoint_d2h_bytes)
+        noise_floor = max(1e-4, .01 * max(r_mean, other_mean))
+        target, reason = current, 'balanced_or_no_buffer_pressure'
+        if current < 2 and (credit_wait > noise_floor or starvation > noise_floor):
+            target, reason = 2, 'restore_overlap_capacity'
+        elif r_mean > other_mean * (1.0 + adaptive_hysteresis):
+            # More cache cannot fix a sustained R throughput deficit.
+            reason = 'r_full_cycle_bottleneck'
+        elif credit_wait > noise_floor and starvation > noise_floor:
+            target, reason = current + 1, 'credit_pressure_with_consumer_starvation'
+        elif current > 2 and credit_wait <= noise_floor and all(
+                r['peak_resident_segments'] < current - 1 for r in recent):
+            target, reason = current - 1, 'unused_buffer_capacity'
+        changed = _set_active_slots(target, reason, measured)
+        slot_policy_history.append(dict(segment=int(telemetry['consumer_done']),
+            old=current, new=int(slot_state['active']), changed=changed,
+            reason=reason, **measured))
+    transfer_stats = dict(h2d_bytes=0, d2d_bytes=0, d2h_bytes=checkpoint_d2h_bytes,
+                          operator_redistribution_bytes=int(operator_redistribution_bytes))
     h2d_events, recompute_events, d2d_events = [], [], []
     stream_h = torch.cuda.Stream(device=device_h)
+    # R's producer thread submits H and the local ODE to this same stream in
+    # one host-side sequence.  Remote ODEs still have independent workers;
+    # their D2D inputs are submitted by the transfer worker.
+    h_compute_condition = threading.Condition()
+    h_compute_progress = {'submitted': -1}
     copy_h = torch.cuda.Stream(device=device_h)
-    copy_n = torch.cuda.Stream(device=device_n)
+    send_h = torch.cuda.Stream(device=device_h)
+    copy_streams = [torch.cuda.Stream(device=dev) for dev in reverse_devices]
+    operator_streams = [stream_h if dev == device_h else torch.cuda.Stream(device=dev)
+                        for dev in reverse_devices]
     stream_h.wait_stream(torch.cuda.current_stream(device_h))
     copy_h.wait_stream(torch.cuda.current_stream(device_h))
-    copy_n.wait_stream(torch.cuda.current_stream(device_n))
+    send_h.wait_stream(torch.cuda.current_stream(device_h))
+    for dev, copy_stream in zip(reverse_devices, copy_streams):
+        copy_stream.wait_stream(torch.cuda.current_stream(dev))
+    for dev, compute_stream in zip(reverse_devices, operator_streams):
+        compute_stream.wait_stream(torch.cuda.current_stream(dev))
+
+    def _copy_device_tensor(value, target_rank, target_stream):
+        """D2D for anchors/migrations/results, with both copy streams explicit."""
+        target_dev = reverse_devices[target_rank]
+        if value.device == target_dev:
+            return value
+        source_rank = reverse_devices.index(value.device)
+        source_copy = send_h if value.device == device_h else copy_streams[source_rank]
+        destination_copy = copy_streams[target_rank]
+        produced = torch.cuda.Event()
+        produced.record(torch.cuda.current_stream(value.device))
+        with torch.cuda.stream(source_copy), torch.cuda.stream(destination_copy):
+            source_copy.wait_event(produced)
+            result = value.to(target_dev, non_blocking=True)
+            copied = torch.cuda.Event()
+            copied.record(destination_copy)
+        value.record_stream(source_copy)
+        target_stream.wait_event(copied)
+        result.record_stream(target_stream)
+        return result
+    backward_rhs = tuple(_backward_rhs_factory(*reverse_masks[rank])
+                         for rank in range(len(reverse_devices)))
+    pending_backward_h = [None] * len(reverse_devices)
     stages = []
+    prefetch_condition = threading.Condition()
+    prefetch_progress = {'cursor': 0, 'completed': -1, 'ready': {}, 'error': None}
     staging_peak = dict(host=0, gpu=0)
     if prefetch and segments:
         stages = [dict(host=None, gpu=None, ready=None, consumed=None, index=None)
-                  for _ in range(effective_max_slots)]
+                  for _ in range(checkpoint_slot_count)]
 
     def _stage(pos):
-        slot = stages[pos % effective_max_slots]
+        slot = stages[pos % checkpoint_slot_count]
         if slot['index'] == pos:
             return slot
         for event in (slot['ready'], slot['consumed']):
@@ -11886,8 +12283,9 @@ def flow_imb_memory_pipeline(
                     telemetry['slot_event_wait_s'] += wait_elapsed
                     if wait_elapsed > 1e-7:
                         telemetry['slot_event_waits'] += 1
-        # Formats and ranks may differ by checkpoint. Only these two slots
-        # own pinned / device payloads; the checkpoint collection stays on CPU.
+        # Formats/ranks may differ. Only bounded slots own pinned/device
+        # payloads; the full checkpoint collection remains pageable on CPU.
+        stage_started = time.perf_counter()
         slot.update(host=None, gpu=None)
         checkpoint = checkpoints[segments[pos]]
         host = checkpoint.with_tensors(
@@ -11901,6 +12299,10 @@ def flow_imb_memory_pipeline(
             gpu = checkpoint.with_tensors(t.to(device_h, non_blocking=True) for t in host.tensors)
             ready.record(copy_h)
         slot.update(host=host, gpu=gpu, ready=ready, consumed=None, index=pos)
+        checkpoint_stage_times[pos] = {
+            'host_prepare_s': time.perf_counter() - stage_started,
+            'begin': begin, 'ready': ready,
+        }
         staging_peak['host'] = max(staging_peak['host'], sum(
             st['host'].nbytes for st in stages if st['host'] is not None))
         staging_peak['gpu'] = max(staging_peak['gpu'], sum(
@@ -11919,13 +12321,62 @@ def flow_imb_memory_pipeline(
                     telemetry['queue_full_puts'] += 1
         return False
 
+    def _prefetch_worker():
+        """Prepare pinned buffers/H2D ahead without blocking H recompute CPU work."""
+        try:
+            with torch.cuda.device(device_h), torch.no_grad():
+                for pos in range(len(segments)):
+                    with prefetch_condition:
+                        while not stop.is_set() and (
+                                pos > prefetch_progress['cursor'] + prefetch_state['ahead']
+                                or pos - checkpoint_slot_count > prefetch_progress['completed']):
+                            prefetch_condition.wait(timeout=0.1)
+                        if stop.is_set():
+                            return
+                    slot = _stage(pos)
+                    with prefetch_condition:
+                        prefetch_progress['ready'][pos] = slot
+                        prefetch_condition.notify_all()
+        except Exception as exc:
+            with prefetch_condition:
+                prefetch_progress['error'] = exc
+                prefetch_condition.notify_all()
+        finally:
+            copy_h.synchronize()
+
+    def _take_prefetched(pos):
+        started_wait = time.perf_counter()
+        with prefetch_condition:
+            while pos not in prefetch_progress['ready']:
+                if prefetch_progress['error'] is not None:
+                    raise RuntimeError('Checkpoint prefetch worker failed') from prefetch_progress['error']
+                if stop.is_set():
+                    raise RuntimeError('Checkpoint prefetch cancelled')
+                prefetch_condition.wait(timeout=0.1)
+            slot = prefetch_progress['ready'].pop(pos)
+        return slot, time.perf_counter() - started_wait
+
     def _producer():
         try:
             with torch.cuda.device(device_h), torch.no_grad():
                 for pos, checkpoint_idx in enumerate(segments):
+                    with h_compute_condition:
+                        while h_compute_progress['submitted'] < pos - 1 and not stop.is_set():
+                            h_compute_condition.wait(timeout=0.1)
+                        if stop.is_set():
+                            return
                     acquired, credit_elapsed = _acquire_segment_slot()
                     if not acquired:
                         return
+                    scheduling_wait_started = time.perf_counter()
+                    with scheduling_condition:
+                        while (scheduling_progress['pause_after'] is not None and
+                               pos > scheduling_progress['pause_after'] and not stop.is_set()):
+                            scheduling_condition.wait(timeout=0.1)
+                        if stop.is_set():
+                            return
+                        scheduling_progress['started'] = pos
+                    scheduling_wait_s = time.perf_counter() - scheduling_wait_started
                     if credit_elapsed > 1e-5:
                         with telemetry_lock:
                             telemetry['producer_credit_waits'] += 1
@@ -11933,20 +12384,28 @@ def flow_imb_memory_pipeline(
                     producer_started = time.perf_counter()
                     start = checkpoints[checkpoint_idx].step
                     end = checkpoints[checkpoint_idx + 1].step
+                    plan = segment_plans[pos]
+                    replay_times = replay_grid[plan['reverse_left']:plan['reverse_right'] + 1]
                     recompute_started = time.perf_counter()
+                    prefetch_wait_s = 0.0
+                    checkpoint_ready = None
                     with torch.cuda.stream(stream_h):
+                        prepare_begin = torch.cuda.Event(enable_timing=True)
+                        prepare_begin.record(stream_h)
                         if prefetch:
-                            slot = _stage(pos)
+                            slot, prefetch_wait_s = _take_prefetched(pos)
+                            checkpoint_ready = bool(slot['ready'].query())
                             stream_h.wait_event(slot['ready'])
+                            checkpoint_on_compute = torch.cuda.Event(enable_timing=True)
+                            checkpoint_on_compute.record(stream_h)
                             h2, h4 = decode_checkpoint(slot['gpu'])
-                            if pos + 1 < len(segments) and slot_state['active'] > 1:
-                                _stage(pos + 1)  # Reverse-order checkpoint prefetch.
                         else:
                             begin, ready = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
                             begin.record(stream_h)
                             checkpoint = checkpoints[checkpoint_idx]
                             encoded = checkpoint.with_tensors(t.to(device_h) for t in checkpoint.tensors)
                             ready.record(stream_h)
+                            checkpoint_on_compute = ready
                             h2d_events.append((begin, ready))
                             transfer_stats['h2d_bytes'] += checkpoint.nbytes
                             h2, h4 = decode_checkpoint(encoded)
@@ -11954,155 +12413,708 @@ def flow_imb_memory_pipeline(
                         begin = torch.cuda.Event(enable_timing=True)
                         done = torch.cuda.Event(enable_timing=True)
                         begin.record(stream_h)
+                        recompute_nfe_before = nfe['recompute_h']
                         history2, history4 = [h2.clone()], [h4.clone()]
-                        replay_times = [float(grid[start])]
-                        for k in range(start, end):
-                            count = replay_counts[k]
-                            local_times = np.linspace(grid[k], grid[k + 1], count + 1)
-                            for left, right in zip(local_times[:-1], local_times[1:]):
-                                h2, h4 = _solve(_recompute_rhs, (h2, h4),
-                                               float(right - left), 'recompute_h')
-                                history2.append(h2)
-                                history4.append(h4)
-                                replay_times.append(float(right))
+                        # Stop BEFORE the next saved checkpoint: it has already
+                        # been used as a right anchor by the preceding block.
+                        for mesh in range(plan['start'], plan['end'] - 1):
+                            h2, h4 = _solve(_recompute_rhs, (h2, h4),
+                                           replay_grid[mesh + 1] - replay_grid[mesh],
+                                           'recompute_h')
+                            history2.append(h2)
+                            history4.append(h4)
+                        if plan['first']:
+                            # Final H is already live after physical evolution.
+                            # Reuse it directly; no final-checkpoint H2D or solve.
+                            h_rank = reverse_devices.index(device_h)
+                            history2.append(_copy_device_tensor(H2, h_rank, stream_h))
+                            history4.append(_copy_device_tensor(H4, h_rank, stream_h))
+                            transfer_stats['final_anchor_d2d_bytes'] = (
+                                per_h if forward_owner_device != device_h else 0)
                         segment_h = (torch.stack(history2), torch.stack(history4))
                         del history2, history4, h2, h4
                         done.record(stream_h)
                         recompute_events.append((begin, done))
                         if prefetch:
                             slot['consumed'] = done
-                    # Complete source work before cross-device DMA. This waits in
-                    # the producer only; current segment ODEs continue on device_n.
-                    done.synchronize()
-                    recompute_elapsed = time.perf_counter() - recompute_started
-                    d2d_started = time.perf_counter()
-                    if device_h != device_n:
-                        with torch.cuda.stream(copy_n):
-                            begin_copy = torch.cuda.Event(enable_timing=True)
-                            ready_n = torch.cuda.Event(enable_timing=True)
-                            begin_copy.record(copy_n)
-                            segment_n = tuple(v.to(device_n, non_blocking=True) for v in segment_h)
-                            ready_n.record(copy_n)
-                        d2d_events.append((begin_copy, ready_n))
-                        transfer_stats['d2d_bytes'] += len(replay_times) * per_h
-                    else:
-                        segment_n, ready_n = segment_h, done
-                    producer_elapsed = time.perf_counter() - producer_started
+                    # H has been submitted, not host-synchronized. Its event
+                    # protects both the local O solve and source D2D stream.
+                    # Publish metadata before workers can post completions.
+                    h_submitted = time.perf_counter()
+                    if prefetch:
+                        with prefetch_condition:
+                            prefetch_progress['completed'] = pos
+                            prefetch_progress['cursor'] = pos + 1
+                            prefetch_condition.notify_all()
+                    stage_time = checkpoint_stage_times.pop(pos, None)
                     producer_record = {
                         'index': int(pos), 'start_step': int(start), 'end_step': int(end),
-                        'points': int(len(replay_times)),
-                        'producer_wall_s': float(producer_elapsed),
-                        'recompute_wall_s': float(recompute_elapsed),
-                        'd2d_submit_wall_s': float(time.perf_counter() - d2d_started),
+                        'points': int(plan['points']),
+                        'reverse_start_l': float(replay_times[-1]),
+                        'reverse_end_l': float(replay_times[0]),
+                        'reverse_intervals': len(replay_times) - 1,
+                        'recompute_intervals': max(0, plan['end'] - plan['start'] - 1),
+                        'recompute_nfe': int(nfe['recompute_h'] - recompute_nfe_before),
+                        'reused_checkpoint_anchor': int(start) if start else None,
+                        'recompute_submit_wall_s': float(h_submitted - recompute_started),
+                        'producer_credit_wait_s': float(credit_elapsed),
+                        'producer_scheduling_wait_s': float(scheduling_wait_s),
                         'checkpoint_bytes': int(checkpoints[checkpoint_idx].nbytes),
+                        'checkpoint_prefetch_host_wait_s': float(prefetch_wait_s),
+                        'checkpoint_ready_before_recompute': checkpoint_ready,
+                        'producer_started_s': producer_started - reverse_started,
+                        'h_submitted_s': h_submitted - reverse_started,
+                        '_prepare_begin': prepare_begin, '_h_done': done,
+                        '_h_recompute_begin': begin,
+                        '_checkpoint_on_compute': checkpoint_on_compute,
+                        '_checkpoint_stage': stage_time,
                     }
-                    _telemetry_record('producer', producer_record)
-                    if not _publish(('segment', (
-                            start, end, replay_times, segment_n, segment_h, ready_n,
-                            producer_record))):
+                    if not _publish(('segment', producer_record)):
                         return
-                    del segment_n, segment_h
+                    # The R thread submits both sides of the same-stream handoff.
+                    # Put D2D in its independent worker first so remote copies
+                    # can overlap the local ODE submission and execution.
+                    h_rank = reverse_devices.index(device_h)
+                    transfer_queue.put((pos, segment_h, done, replay_times, plan))
+                    local_result = _consume_operator_segment(
+                        h_rank, segment_h, done, replay_times, plan, pos)
+                    completion_queues[h_rank].put((pos, local_result, segment_h))
+                    del segment_h
                 _publish(('done', None))
         except Exception as exc:
             _publish(('error', exc))
         finally:
             # In particular, never release pinned buffers with outstanding DMA.
-            for stream in (stream_h, copy_h, copy_n):
+            for stream in (stream_h, copy_h, send_h, *copy_streams):
                 stream.synchronize()
 
+    def _transfer_worker():
+        """Fixed device-order D2D, submitted independently of R compute."""
+        try:
+            with torch.cuda.device(device_h), torch.no_grad():
+                while not stop.is_set():
+                    try:
+                        task = transfer_queue.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    if task is None:
+                        return
+                    pos, segment_h, h_ready, replay_times, plan = task
+                    started = time.perf_counter()
+                    segment_copy_events = [None] * len(reverse_devices)
+                    send_h.wait_event(h_ready)
+                    for rank, dev in enumerate(reverse_devices):
+                        if dev == device_h:
+                            continue
+                        if stop.is_set():
+                            return
+                        copy_stream = copy_streams[rank]
+                        # .to uses the source current stream; select both ends.
+                        with torch.cuda.stream(send_h), torch.cuda.stream(copy_stream):
+                            begin_copy = torch.cuda.Event(enable_timing=True)
+                            ready_dev = torch.cuda.Event(enable_timing=True)
+                            begin_copy.record(copy_stream)
+                            segment_dev = tuple(value.to(dev, non_blocking=True)
+                                                for value in segment_h)
+                            ready_dev.record(copy_stream)
+                        for value in segment_h:
+                            value.record_stream(send_h)
+                        del value
+                        d2d_events.append((begin_copy, ready_dev))
+                        segment_copy_events[rank] = (begin_copy, ready_dev)
+                        transfer_stats['d2d_bytes'] += plan['points'] * per_h
+                        # This card need not wait for later cards' submissions.
+                        device_queues[rank].put((pos, segment_dev, ready_dev, replay_times, plan))
+                        del segment_dev
+                    _publish(('transfers_submitted', (pos, dict(
+                        _d2d_events=segment_copy_events,
+                        d2d_submit_wall_s=time.perf_counter() - started,
+                        d2d_submit_started_s=started - reverse_started,
+                        producer_finished_s=time.perf_counter() - reverse_started))))
+                    del task, segment_h, h_ready, replay_times, plan
+        except Exception as exc:
+            work_queue.put(('transfer_error', exc))
+        finally:
+            for copy_stream in (send_h, *copy_streams):
+                copy_stream.synchronize()
+
     reverse_started = time.perf_counter()
+    prefetch_worker = None
+    if prefetch and segments:
+        prefetch_worker = threading.Thread(
+            target=_prefetch_worker, name='memory-flow-prefetch', daemon=True)
+        prefetch_worker.start()
     worker = threading.Thread(target=_producer, name='memory-flow-recompute', daemon=True)
-    worker.start()
+    prefetch_warmup_s = 0.0
     wait_s, reverse_ode_s = 0.0, 0.0
-    h_error = torch.zeros((), device=device_n)
-    h_scaled_error = torch.zeros((), device=device_n)
-    recompute_error = torch.zeros((), device=device_n)
+    h_error = 0.0
+    h_scaled_error = 0.0
+    def _consume_operator_segment(rank, segment, ready_event, replay_times, plan, pos):
+        """Reverse-integrate one operator batch on its owning GPU."""
+        dev = reverse_devices[rank]
+        segment2, segment4 = segment
+        local_o2, local_o4, local_o2i, local_o4i = operator_states[rank]
+        local_h_error = 0.0
+        local_scaled_error = 0.0
+        local_boundary_error = 0.0
+        local_interior_error = 0.0
+        started_local = time.perf_counter()
+        compute_stream = operator_streams[rank]
+        with torch.cuda.device(dev), torch.cuda.stream(compute_stream):
+            stream = compute_stream
+            wait_begin = torch.cuda.Event(enable_timing=True)
+            compute_begin = torch.cuda.Event(enable_timing=True)
+            compute_end = torch.cuda.Event(enable_timing=True)
+            ready_at_start = bool(ready_event.query())
+            wait_begin.record(stream)
+            stream.wait_event(ready_event)
+            compute_begin.record(stream)
+            for tensor in segment:
+                tensor.record_stream(stream)
+            rhs = backward_rhs[rank]
+            rhs_calls_before = rhs.calls
+            def check_endpoint(actual_h, left_h, right_h, left_l, right_l, saved_anchor=False):
+                nonlocal local_h_error, local_scaled_error, local_boundary_error, local_interior_error
+                defects = []
+                for actual, expected, right in zip(actual_h, left_h, right_h):
+                    difference = (actual - expected).abs()
+                    scale = atol + rtol * torch.maximum(expected.abs(), right.abs())
+                    defects.append((difference / scale).max())
+                    absolute = float(difference.max())
+                    local_h_error = max(local_h_error, absolute)
+                    if saved_anchor:
+                        local_boundary_error = max(local_boundary_error, absolute)
+                    else:
+                        local_interior_error = max(local_interior_error, absolute)
+                defect = float(torch.stack(defects).max())
+                local_scaled_error = max(local_scaled_error, defect)
+                if not np.isfinite(defect) or defect > 100.0:
+                    raise RuntimeError(
+                        f'Unstable backward Hamiltonian on [{left_l}, {right_l}]: '
+                        f'scaled endpoint error={defect:.3g}. Refine dl_list, '
+                        'set reverse_max_step explicitly, or tighten rtol/atol.')
+
+            if check_backward_h and pending_backward_h[rank] is not None:
+                # The previous block also consumed its checkpoint's outgoing
+                # reverse interval. Its left reference only becomes available
+                # now; defer this diagnostic instead of recomputing that H.
+                actual_h, right_h, left_l, right_l = pending_backward_h[rank]
+                check_endpoint(actual_h, tuple(value[-1] for value in segment),
+                               right_h, left_l, right_l, saved_anchor=True)
+                pending_backward_h[rank] = None
+                del actual_h, right_h
+            for local in range(len(replay_times) - 2, -1, -1):
+                # H(l_{k+1}) is the anchor for an inverse step, NOT H(l_k).
+                right_index = plan['reverse_left'] + local + 1 - plan['start']
+                right2, right4 = segment2[right_index], segment4[right_index]
+                result = _solve(
+                    rhs,
+                    (right2, right4, local_o2, local_o4, local_o2i, local_o4i),
+                    replay_times[local + 1] - replay_times[local],
+                    'backward_joint')
+                if check_backward_h:
+                    if right_index > 0:
+                        check_endpoint(result[:2], tuple(value[right_index - 1] for value in segment),
+                                       (right2, right4), replay_times[local], replay_times[local + 1],
+                                       saved_anchor=(plan['first'] and right_index == len(segment2) - 1))
+                    else:
+                        pending_backward_h[rank] = (
+                            result[:2], (right2.clone(), right4.clone()),
+                            replay_times[local], replay_times[local + 1])
+                # Optional operator finite checking is centralized in _solve.
+                # Keep only the operator endpoint.  The integrated H endpoint
+                # is an optional diagnostic; the next step is re-anchored
+                # from segment again.
+                local_o2, local_o4, local_o2i, local_o4i = result[2:]
+                del result
+            operator_states[rank] = [local_o2, local_o4, local_o2i, local_o4i]
+            compute_end.record(stream)
+        if dev == device_h:
+            with h_compute_condition:
+                h_compute_progress['submitted'] = pos
+                h_compute_condition.notify_all()
+        submitted_local = time.perf_counter()
+        return (rank, None, local_h_error,
+                local_scaled_error, local_boundary_error, local_interior_error,
+                dict(started_s=started_local - reverse_started,
+                     submitted_s=submitted_local - reverse_started,
+                     _wait_begin=wait_begin, _compute_begin=compute_begin,
+                     _compute_end=compute_end,
+                     ready_at_start=ready_at_start,
+                     nfe=int(rhs.calls - rhs_calls_before),
+                     operator_count=int(local_o2.shape[0])))
+
+    def _operator_worker(rank):
+        """Ordered local solves; other GPUs' progress is not a dependency."""
+        try:
+            with torch.cuda.device(reverse_devices[rank]), torch.no_grad():
+                while not stop.is_set():
+                    try:
+                        task = device_queues[rank].get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    if task is None:
+                        return
+                    pos, segment, ready, times, plan = task
+                    result = _consume_operator_segment(rank, segment, ready, times, plan, pos)
+                    # Retain dense storage until the completion observer sees
+                    # the event. Submission can continue independently.
+                    completion_queues[rank].put((pos, result, segment))
+                    del segment, task, ready, times, plan
+        except Exception as exc:
+            work_queue.put(('consumer_error', exc))
+        finally:
+            operator_streams[rank].synchronize()
+
+    def _completion_worker(rank):
+        """Observe CUDA completion off the ODE/transfer submission paths."""
+        previous_end, previous_finished = None, None
+        try:
+            with torch.cuda.device(reverse_devices[rank]):
+                while not stop.is_set():
+                    try:
+                        task = completion_queues[rank].get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    if task is None:
+                        return
+                    pos, result, segment = task
+                    metrics = result[6]
+                    end = metrics['_compute_end']
+                    end.synchronize()
+                    finished = time.perf_counter() - reverse_started
+                    wait_begin = metrics.pop('_wait_begin')
+                    begin = metrics.pop('_compute_begin')
+                    metrics.update(
+                        finished_s=finished,
+                        compute_s=begin.elapsed_time(end) / 1000.0,
+                        data_wait_s=wait_begin.elapsed_time(begin) / 1000.0,
+                        between_segments_gpu_s=(0.0 if previous_end is None else
+                            max(0.0, previous_end.elapsed_time(wait_begin) / 1000.0)),
+                        between_segments_s=(0.0 if previous_finished is None else
+                            max(0.0, metrics['started_s'] - previous_finished)))
+                    previous_end, previous_finished = end, finished
+                    result = (rank, finished - metrics['started_s'], *result[2:])
+                    del task, segment
+                    _publish(('consumer_done', (pos, rank, result)))
+        except Exception as exc:
+            work_queue.put(('consumer_error', exc))
+
+    reverse_migration_done = False
+    reverse_h_batch_migrated = False
+    reverse_h_recompute_short = None
+    reverse_h_recompute_short_first_segment = None
+    load_balancer = ReverseLoadBalancer(
+        len(reverse_devices), reverse_devices.index(device_h),
+        window=adaptive_window, hysteresis=adaptive_hysteresis,
+        operator_bytes=2 * per_h)
+    reverse_rebalance_history = load_balancer.history
+    remaining_segment_work = [
+        (plan['reverse_right'] - plan['reverse_left'],
+         max(0, plan['end'] - plan['start'] - 1)) for plan in segment_plans]
+
+    def _rebalance_operator_batches(producer_record, consumer_results, *, apply=False):
+        """Plan all-GPU moves from two observations; apply only at a safe boundary."""
+        nonlocal reverse_migration_done, reverse_h_batch_migrated
+        nonlocal operator_redistribution_bytes
+        if not adaptive_scheduling or len(reverse_devices) < 2:
+            return False
+        pos = int(producer_record['index'])
+        counts_before = [int(result[6]['operator_count']) for result in consumer_results]
+        h_rank = reverse_devices.index(device_h)
+        boundary = pos if apply else max(pos, scheduling_progress['started'])
+        caps = None
+        if apply:
+            # No per-segment CUDA query. At the already-drained boundary leave
+            # room for trajectories, replacement rows and ODE intermediates.
+            # 32 row equivalents is a conservative allocation guard, not an
+            # exact peak-memory formula for every solver.
+            caps = []
+            for rank, dev in enumerate(reverse_devices):
+                free, _ = torch.cuda.mem_get_info(dev)
+                reserve = slot_state['active'] * max_segment_points * per_h
+                rebuild = n * 2 * per_h
+                budget = max(0, int(free * adaptive_memory_fraction) - reserve - rebuild)
+                caps.append(min(n, counts_before[rank] + budget // (32 * 2 * per_h)))
+        record = load_balancer.decide(
+            boundary=boundary, remaining=remaining_segment_work[boundary + 1:],
+            completed=completed_by_rank, caps=caps, apply=apply)
+        reverse_migration_done = True
+        if record is None or not record['migration_requested']:
+            return False
+        if not apply:
+            return True
+        target_counts = record['target_counts']
+        migration_started = time.perf_counter()
+        bytes_before = operator_redistribution_bytes
+        # Ensure all source tensors are no longer in flight before replacing
+        # their storage.  This synchronization is restricted to a rebalance
+        # boundary and is not part of every reverse segment.
+        for compute_stream in operator_streams:
+            compute_stream.synchronize()
+        assignments = [[] for _ in reverse_devices]
+        excess = []
+        for source_rank, count in enumerate(counts_before):
+            keep = min(count, target_counts[source_rank])
+            assignments[source_rank].extend((source_rank, index)
+                                            for index in range(keep))
+            excess.extend((source_rank, index) for index in range(keep, count))
+        for target_rank, target_count in enumerate(target_counts):
+            deficit = target_count - len(assignments[target_rank])
+            if deficit > 0:
+                assignments[target_rank].extend(excess[:deficit])
+                del excess[:deficit]
+        if excess:
+            raise RuntimeError('operator rebalance left unassigned operator rows')
+
+        new_states = []
+        new_site_ids = []
+        moved_h_row = False
+        for target_rank, rows in enumerate(assignments):
+            if rows == [(target_rank, i) for i in range(counts_before[target_rank])]:
+                new_states.append(operator_states[target_rank])
+                new_site_ids.append(operator_site_ids[target_rank])
+                continue
+            target_dev = reverse_devices[target_rank]
+            component_parts = [[] for _ in range(4)]
+            id_parts = []
+            for source_rank in range(len(reverse_devices)):
+                source_indices = [index for source, index in rows if source == source_rank]
+                if not source_indices:
+                    continue
+                source_dev = reverse_devices[source_rank]
+                index_tensor = torch.as_tensor(source_indices, device=source_dev,
+                                               dtype=torch.long)
+                if source_rank != target_rank:
+                    if source_rank == h_rank or target_rank == h_rank:
+                        moved_h_row = True
+                for component, values in enumerate(operator_states[source_rank]):
+                    part = values.index_select(0, index_tensor)
+                    if part.device != target_dev:
+                        operator_redistribution_bytes += int(
+                            part.numel() * part.element_size())
+                        part = _copy_device_tensor(
+                            part, target_rank, torch.cuda.current_stream(target_dev))
+                    component_parts[component].append(part)
+                ids_part = operator_site_ids[source_rank].index_select(0, index_tensor)
+                if ids_part.device != target_dev:
+                    ids_part = _copy_device_tensor(
+                        ids_part, target_rank, torch.cuda.current_stream(target_dev))
+                id_parts.append(ids_part)
+            if not rows:
+                # Keep a correctly shaped empty batch on GPUs that are not
+                # selected by the new load split.
+                source_state = operator_states[target_rank]
+                new_states.append([value[:0].clone() for value in source_state])
+                new_site_ids.append(operator_site_ids[target_rank][:0].clone())
+            else:
+                new_states.append([
+                    torch.cat(parts, dim=0) if len(parts) > 1 else parts[0]
+                    for parts in component_parts])
+                new_site_ids.append(
+                    torch.cat(id_parts, dim=0) if len(id_parts) > 1 else id_parts[0])
+        operator_states[:] = new_states
+        operator_site_ids[:] = new_site_ids
+        # Migration builds replacement tensors on the ordinary device stream.
+        # The H GPU's next local solve now uses the shared compute stream.
+        for dev, compute_stream in zip(reverse_devices, operator_streams):
+            compute_stream.wait_stream(torch.cuda.current_stream(dev))
+        reverse_h_batch_migrated = reverse_h_batch_migrated or moved_h_row
+        record['counts_after'] = [int(state[0].shape[0]) for state in operator_states]
+        record['redistribution_bytes'] = int(operator_redistribution_bytes)
+        record['migration_bytes'] = int(operator_redistribution_bytes - bytes_before)
+        record['migration_submit_s'] = time.perf_counter() - migration_started
+        record['moved'] = True
+        record['transfers'] = [dict(source_rank=src, target_rank=dst,
+            operators=sum(source == src for source, _ in rows))
+            for dst, rows in enumerate(assignments) for src in range(len(reverse_devices))
+            if src != dst and any(source == src for source, _ in rows)]
+        load_balancer.migrated(pos, record['migration_submit_s'])
+        return True
+
+    pending_segments = {}
+    finalized_segments = 0
+    producer_finished = False
+    previous_r_end_event = None
+    # R's local ODE is submitted by _producer; launching a second R operator
+    # worker would reintroduce the host handoff this path is designed to avoid.
+    h_rank = reverse_devices.index(device_h)
+    operator_workers = [threading.Thread(
+        target=_operator_worker, args=(rank,), name=f'memory-flow-operator-{rank}', daemon=True)
+        for rank in range(len(reverse_devices)) if rank != h_rank]
+    completion_workers = [threading.Thread(
+        target=_completion_worker, args=(rank,), name=f'memory-flow-completion-{rank}', daemon=True)
+        for rank in range(len(reverse_devices))]
+    transfer_worker = threading.Thread(
+        target=_transfer_worker, name='memory-flow-transfer', daemon=True)
+
+    def _finish_segment(pos, entry):
+        """Collect measurements after completion without gating other cards."""
+        nonlocal reverse_ode_s, h_error, h_scaled_error, previous_r_end_event
+        nonlocal reverse_h_recompute_short, reverse_h_recompute_short_first_segment
+        producer_record, results = entry['producer'], entry['results']
+        measurements = [result[6] for result in results]
+        h_rank = reverse_devices.index(device_h)
+        prepare_begin = producer_record.pop('_prepare_begin')
+        h_done = producer_record.pop('_h_done')
+        h_recompute_begin = producer_record.pop('_h_recompute_begin')
+        copy_events = producer_record.pop('_d2d_events')
+        checkpoint_on_compute = producer_record.pop('_checkpoint_on_compute')
+        stage_time = producer_record.pop('_checkpoint_stage')
+        r_between_segments_gpu_s = (0.0 if previous_r_end_event is None else
+                                    max(0.0, previous_r_end_event.elapsed_time(prepare_begin) / 1000.0))
+        previous_r_end_event = measurements[h_rank]['_compute_end']
+        h_prepare_s = prepare_begin.elapsed_time(h_done) / 1000.0
+        h_cycle_s = prepare_begin.elapsed_time(measurements[h_rank]['_compute_end']) / 1000.0
+        checkpoint_lead = 0.0 if stage_time is None else (
+            stage_time['host_prepare_s'] +
+            stage_time['begin'].elapsed_time(stage_time['ready']) / 1000.0)
+        # All consumers have actually completed. Only now may timing events
+        # be read and public JSON records replace the private CUDA objects.
+        producer_record.update(
+            h_prepare_gpu_s=h_prepare_s, h_gpu_cycle_s=h_cycle_s,
+            h_recompute_gpu_s=max(0.0, h_recompute_begin.elapsed_time(h_done) / 1000.0),
+            checkpoint_decode_gpu_s=max(0.0,
+                checkpoint_on_compute.elapsed_time(h_recompute_begin) / 1000.0),
+            d2d_gpu_s=[0.0 if pair is None else pair[0].elapsed_time(pair[1]) / 1000.0
+                       for pair in copy_events],
+            r_between_segments_gpu_s=r_between_segments_gpu_s,
+            checkpoint_exposed_wait_gpu_s=max(0.0,
+                prepare_begin.elapsed_time(checkpoint_on_compute) / 1000.0),
+            r_post_h_gpu_gap_s=max(0.0, h_cycle_s - h_prepare_s -
+                                  measurements[h_rank]['compute_s']),
+            recompute_wall_s=h_prepare_s,  # compatibility: now a CUDA interval
+            producer_wall_s=producer_record['producer_finished_s'] -
+                            producer_record['producer_started_s'],
+            checkpoint_prepare_h2d_s=checkpoint_lead)
+        for measurement in measurements:
+            measurement.pop('_compute_end')
+        _telemetry_record('producer', dict(producer_record))
+        consumer_elapsed = (max(m['finished_s'] for m in measurements) -
+                            min(m['started_s'] for m in measurements))
+        reverse_ode_s += consumer_elapsed
+        if prefetch and adaptive_scheduling:
+            lead = producer_record['checkpoint_prepare_h2d_s']
+            previous = prefetch_state['lead_s_ema']
+            lead = lead if previous is None else .5 * previous + .5 * lead
+            prefetch_state['lead_s_ema'] = lead
+            h_cycle = h_cycle_s
+            desired = min(checkpoint_slot_count - 1,
+                          max(1, int(np.ceil(1.25 * lead / max(h_cycle, 1e-9)))))
+            if desired != prefetch_state['ahead']:
+                prefetch_state['changes'].append(dict(
+                    segment=pos + 1, ahead=desired, prepare_h2d_s=lead, h_gpu_work_s=h_cycle))
+                prefetch_state['ahead'] = desired
+                with prefetch_condition:
+                    prefetch_condition.notify_all()
+
+        # A useful measured change schedules ONE rendezvous at the newest
+        # segment already admitted by R. Ordinary segment completion never
+        # holds up the independent device queues.
+        migrated = False
+        if adaptive_scheduling:
+            load_balancer.observe(segment=pos,
+                counts=[m['operator_count'] for m in measurements],
+                compute_s=[m['compute_s'] for m in measurements],
+                nfe=[m['nfe'] for m in measurements],
+                intervals=producer_record['reverse_intervals'],
+                h_recompute_s=producer_record['h_recompute_gpu_s'],
+                h_nfe=producer_record['recompute_nfe'],
+                h_intervals=producer_record['recompute_intervals'],
+                decode_s=producer_record['checkpoint_decode_gpu_s'],
+                copy_s=sum(producer_record['d2d_gpu_s']),
+                copy_bytes=producer_record['points'] * per_h * (len(reverse_devices)-1))
+        other_times = [m['compute_s'] for rank, m in enumerate(measurements)
+                       if rank != h_rank and m['operator_count'] > 0]
+        if other_times:
+            reverse_h_recompute_short = bool(
+                h_prepare_s <= min(other_times) * (1.0 - adaptive_hysteresis))
+            if pos == 0:
+                reverse_h_recompute_short_first_segment = reverse_h_recompute_short
+        # Hold only the small host planning section under this lock so R cannot
+        # admit another segment between the cost forecast and boundary choice.
+        with scheduling_condition:
+            if scheduling_progress['pause_after'] is None and pos < len(segments) - 1:
+                boundary = max(pos, scheduling_progress['started'])
+                if boundary < len(segments) - 1:
+                    if _rebalance_operator_batches(producer_record, results):
+                        scheduling_progress['pause_after'] = boundary
+                        rebalance_rendezvous.append(dict(
+                            requested_after=pos, boundary=boundary,
+                            requested_s=time.perf_counter() - reverse_started,
+                            proposal=dict(reverse_rebalance_history[-1])))
+        if scheduling_progress['pause_after'] == pos:
+            migrated = _rebalance_operator_batches(
+                producer_record, results, apply=True)
+            rebalance_rendezvous[-1].update(
+                completed_s=time.perf_counter() - reverse_started, moved=bool(migrated),
+                resolution=dict(reverse_rebalance_history[-1]))
+            with scheduling_condition:
+                scheduling_progress['pause_after'] = None
+                scheduling_condition.notify_all()
+        h_error = max(h_error, *(result[2] for result in results))
+        h_scaled_error = max(h_scaled_error, *(result[3] for result in results))
+        counts = [m['operator_count'] for m in measurements]
+        consumer_record = {
+            **producer_record,
+            'consumer_wall_s': float(consumer_elapsed),
+            'consumer_gpu_wall_s': [float(result[1]) for result in results],
+            'consumer_gpu_compute_s': [m['compute_s'] for m in measurements],
+            'consumer_gpu_nfe': [m['nfe'] for m in measurements],
+            'consumer_gpu_data_wait_s': [m['data_wait_s'] for m in measurements],
+            'consumer_gpu_started_s': [m['started_s'] for m in measurements],
+            'consumer_gpu_submitted_s': [m['submitted_s'] for m in measurements],
+            'consumer_gpu_finished_s': [m['finished_s'] for m in measurements],
+            'consumer_gpu_between_segments_s': [m['between_segments_s'] for m in measurements],
+            'consumer_gpu_between_segments_gpu_s': [m['between_segments_gpu_s'] for m in measurements],
+            'consumer_gpu_ready_at_start': [m['ready_at_start'] for m in measurements],
+            'peak_resident_segments': entry['peak_resident_segments'],
+            'h_saved_boundary_max_abs': (max(result[4] for result in results)
+                                         if check_backward_h else None),
+            'h_replay_interior_max_abs': (max(result[5] for result in results)
+                                          if check_backward_h else None),
+            'operator_batch_sizes': counts,
+            'operator_batch_sizes_after': ([int(state[0].shape[0]) for state in operator_states]
+                                            if migrated else counts),
+            'h_batch_migrated': bool(migrated),
+            'queue_wait_s': float(entry['queue_wait_s']),
+        }
+        _telemetry_record('consumer', consumer_record)
+        # Completion observers dropped their dense segments after GPU work.
+        # A shared segment credit lasts until the last consumer has finished.
+        _release_segment_slot()
+        _maybe_adjust_slots()
+        if progress_callback is not None:
+            progress_callback(dict(phase='reverse', completed_segments=pos + 1,
+                total_segments=len(segments), elapsed_s=time.perf_counter() - started,
+                active_slots=int(slot_state['active']),
+                record=dict(consumer_record)))
+
     try:
-        while True:
+        if prefetch_worker is not None:
+            # Startup has no earlier H work to hide the first transfer behind.
+            # Warm the first checkpoint before starting the recompute worker.
+            warmup_started = time.perf_counter()
+            with prefetch_condition:
+                while 0 not in prefetch_progress['ready']:
+                    if prefetch_progress['error'] is not None:
+                        raise RuntimeError('Checkpoint prefetch warmup failed') from prefetch_progress['error']
+                    prefetch_condition.wait(timeout=0.1)
+                initial_ready = prefetch_progress['ready'][0]['ready']
+            initial_ready.synchronize()
+            prefetch_warmup_s = time.perf_counter() - warmup_started
+        for observer in completion_workers:
+            observer.start()
+        transfer_worker.start()
+        for consumer in operator_workers:
+            consumer.start()
+        worker.start()
+        while not producer_finished or finalized_segments < len(segments):
             wait_started = time.perf_counter()
             queue_empty_before = work_queue.empty()
             kind, packet = work_queue.get()
             queue_wait = time.perf_counter() - wait_started
             wait_s += queue_wait
             if queue_empty_before:
-                with telemetry_lock:
-                    telemetry['queue_empty_gets'] += 1
-                    telemetry['consumer_queue_wait_s'] += queue_wait
+                telemetry['queue_empty_gets'] += 1
+                telemetry['consumer_queue_wait_s'] += queue_wait
             if kind == 'error':
                 raise RuntimeError('Hamiltonian recomputation worker failed') from packet
+            if kind == 'consumer_error':
+                raise packet
+            if kind == 'transfer_error':
+                raise RuntimeError('Trajectory D2D submission worker failed') from packet
             if kind == 'done':
-                break
-            start, end, replay_times, segment_n, segment_h, ready_n, producer_record = packet
-            torch.cuda.current_stream(device_n).wait_event(ready_n)
-            for tensor in segment_n:
-                tensor.record_stream(torch.cuda.current_stream(device_n))
-            del tensor
-            ode_started = time.perf_counter()
-            if diagnostics:
-                endpoint = next(c for c in checkpoints if c.step == end)
-                encoded = endpoint.with_tensors(t.to(device_n) for t in endpoint.tensors)
-                transfer_stats['diagnostic_h2d_bytes'] = (
-                    transfer_stats.get('diagnostic_h2d_bytes', 0) + endpoint.nbytes)
-                expected_h = decode_checkpoint(encoded)
-                for history, expected in zip(segment_n, expected_h):
-                    recompute_error = torch.maximum(recompute_error, (history[-1] - expected).abs().max())
-                del history, expected, expected_h, encoded
-            for local in range(len(replay_times) - 2, -1, -1):
-                # H(l_{k+1}) is the anchor for an inverse step, NOT H(l_k).
-                right2, right4 = segment_n[0][local + 1], segment_n[1][local + 1]
-                for lo in range(0, n, batch_size):
-                    hi = min(lo + batch_size, n)
-                    result = _solve(_backward_rhs,
-                                    (right2, right4, op2[lo:hi], op4[lo:hi], op2i[lo:hi], op4i[lo:hi]),
-                                    replay_times[local + 1] - replay_times[local], 'backward_joint')
-                    defects = []
-                    for actual, history in zip(result[:2], segment_n):
-                        difference = (actual - history[local]).abs()
-                        scale = atol + rtol * torch.maximum(history[local].abs(), history[local + 1].abs())
-                        defects.append((difference / scale).max())
-                        h_error = torch.maximum(h_error, difference.max())
-                    defect = torch.stack(defects).max()
-                    h_scaled_error = torch.maximum(h_scaled_error, defect)
-                    if not bool(torch.isfinite(defect)) or float(defect) > 100.0:
-                        raise RuntimeError(
-                            f'Unstable backward Hamiltonian on [{replay_times[local]}, '
-                            f'{replay_times[local + 1]}]: scaled endpoint error={float(defect):.3g}. '
-                            'Reduce reverse_max_step or tighten rtol/atol.')
-                    if not all(bool(torch.isfinite(value).all()) for value in result[2:]):
-                        raise RuntimeError('Nonfinite backward operator state')
-                    # Keep only the operator endpoint.  The integrated H
-                    # endpoint is a round-trip diagnostic; the next reverse
-                    # micro-step is re-anchored from segment_n again.
-                    op2[lo:hi], op4[lo:hi], op2i[lo:hi], op4i[lo:hi] = result[2:]
-                    del actual, history, difference, scale, defects
-                    del result
-            torch.cuda.current_stream(device_n).synchronize()
-            consumer_elapsed = time.perf_counter() - ode_started
-            reverse_ode_s += consumer_elapsed
-            _telemetry_record('consumer', {
-                **producer_record,
-                'consumer_wall_s': float(consumer_elapsed),
-                'queue_wait_s': float(queue_wait),
-            })
-            del packet, segment_n, segment_h, right2, right4
-            # Release memory before allowing the producer to build another segment.
-            _release_segment_slot()
-            _maybe_adjust_slots()
+                producer_finished = True
+            elif kind == 'segment':
+                producer_record = packet
+                pos = producer_record['index']
+                pending_segments[pos] = dict(producer=producer_record,
+                    results=[None] * len(reverse_devices), queue_wait_s=queue_wait,
+                    transfers_submitted=False, peak_resident_segments=inflight_count)
+                for rank in range(len(reverse_devices)):
+                    resident_segments[rank] += 1
+                    peak_resident_segments[rank] = max(
+                        peak_resident_segments[rank], resident_segments[rank])
+                del packet
+            elif kind == 'transfers_submitted':
+                pos, transfer_record = packet
+                pending_segments[pos]['producer'].update(transfer_record)
+                pending_segments[pos]['transfers_submitted'] = True
+            elif kind == 'consumer_done':
+                pos, rank, result = packet
+                completed_by_rank[rank] = max(completed_by_rank[rank], pos)
+                resident_segments[rank] -= 1
+                pending_segments[pos]['results'][rank] = result
+            # Per-device FIFO order means fully completed segments form a
+            # prefix. Either transfer metadata or completion can arrive last.
+            while (finalized_segments in pending_segments and
+                   pending_segments[finalized_segments]['transfers_submitted'] and
+                   all(item is not None for item in pending_segments[finalized_segments]['results'])):
+                entry = pending_segments.pop(finalized_segments)
+                _finish_segment(finalized_segments, entry)
+                finalized_segments += 1
     finally:
         stop.set()
-        worker.join()
+        with h_compute_condition:
+            h_compute_condition.notify_all()
+        with prefetch_condition:
+            prefetch_condition.notify_all()
+        with inflight_condition:
+            inflight_condition.notify_all()
+        with scheduling_condition:
+            scheduling_condition.notify_all()
+        for local_queue in [transfer_queue, *device_queues, *completion_queues]:
+            local_queue.put(None)
+        for consumer in operator_workers:
+            if consumer.ident is not None:
+                consumer.join()
+        if prefetch_worker is not None:
+            prefetch_worker.join()
+        if worker.ident is not None:
+            worker.join()
+        if transfer_worker.ident is not None:
+            transfer_worker.join()
+        for observer in completion_workers:
+            if observer.ident is not None:
+                observer.join()
+        # Consumers may have exited early with queued transfers in flight.
+        # Drain tensors only after every associated CUDA stream is finished.
+        for local_queue in [transfer_queue, *device_queues, *completion_queues]:
+            while not local_queue.empty():
+                local_queue.get_nowait()
+        while not work_queue.empty():
+            work_queue.get_nowait()
     backward_s = time.perf_counter() - reverse_started
+    transfer_stats['operator_redistribution_bytes'] = int(operator_redistribution_bytes)
 
-    # CDW expectation values and imbalance, on GPU until the final output copy.
-    idx = torch.arange(n, device=device_n)
-    occupation = (idx % 2 == 0).to(op2.dtype)
-    pairs = occupation[:, None] * occupation[None, :]
-    pairs.fill_diagonal_(0)
-    density2 = torch.diagonal(op2, dim1=-2, dim2=-1) @ occupation
-    density4 = (op4[:, idx[:, None], idx[:, None], idx[None, :], idx[None, :]]
-                - op4[:, idx[:, None], idx[None, :], idx[None, :], idx[:, None]])
-    density = density2 + (density4 * pairs).sum(dim=(-2, -1))
-    imbalance = float(2.0 * ((1 - 2 * (idx % 2)) * density).sum() / n)
+    # Each GPU reduces its own operators to one site-weighted contribution.
+    # The H-recompute GPU sums the scalars and assembles the small Density
+    # vector by site ID before returning it to CPU. Site IDs remain valid
+    # after arbitrary reverse operator migration.
+    local_observables = []
+    for rank, state in enumerate(operator_states):
+        with torch.cuda.device(reverse_devices[rank]):
+            local_observables.append(_memory_batch_cdw_contribution(
+                state[0], state[1], operator_site_ids[rank]))
+    contributions = []
+    imbalance_d2d_bytes = 0
+    result_rank = reverse_devices.index(device_h)
+    result_stream = torch.cuda.current_stream(device_h)
+    for _, contribution in local_observables:
+        if contribution.device != device_h:
+            imbalance_d2d_bytes += contribution.numel() * contribution.element_size()
+        contributions.append(_copy_device_tensor(contribution, result_rank, result_stream))
+    imbalance = float(torch.stack(contributions).sum())
+    transfer_stats['imbalance_d2d_bytes'] = int(imbalance_d2d_bytes)
+    density = torch.empty(n, dtype=H2.dtype, device=device_h)
+    for site_ids, (local_density, _) in zip(operator_site_ids, local_observables):
+        density.index_copy_(0, _copy_device_tensor(site_ids, result_rank, result_stream),
+                           _copy_device_tensor(local_density, result_rank, result_stream))
+    del local_observables, contributions
+
+    # Final Hamiltonian-derived outputs are computed on the sampling owner.
+    idx = torch.arange(n, device=forward_owner_device)
     hfint = (H4[idx[:, None], idx[:, None], idx[None, :], idx[None, :]]
              - H4[idx[:, None], idx[None, :], idx[None, :], idx[:, None]])
     hf_cpu = hfint.cpu().numpy()
@@ -12123,16 +13135,42 @@ def flow_imb_memory_pipeline(
 
     producer_records = telemetry['producer_records']
     consumer_records = telemetry['consumer_records']
+    consumer_gpu_times = []
+    for rank in range(len(reverse_devices)):
+        values = [record['consumer_gpu_wall_s'][rank] for record in consumer_records
+                  if len(record.get('consumer_gpu_wall_s', ())) > rank]
+        consumer_gpu_times.append(_metric_summary(
+            [{'consumer_gpu_wall_s': value} for value in values], 'consumer_gpu_wall_s'))
     with work_queue.mutex:
         queue_maxsize_final = int(work_queue.maxsize)
     telemetry_report = {
-        'queue_maxsize_initial': int(max(1, slot_state['initial'] - 1)),
+        'queue_maxsize_initial': 0,
         'queue_maxsize_final': queue_maxsize_final,
+        'queue_policy': 'unbounded_control_inbox_bounded_gpu_segment_credits',
+        'reverse_dispatch_policy': 'per_gpu_fifo_local_dependencies',
+        'r_dispatch_policy': 'same_thread_h_then_local_operator_before_independent_d2d',
+        'd2d_destination_order': 'fixed_reverse_device_order',
+        'completion_policy': 'cuda_events_with_separate_observer_threads',
+        'per_segment_global_barrier': False,
+        'peak_inflight_segments': int(peak_inflight_count),
+        'peak_resident_segments_per_gpu': list(peak_resident_segments),
+        'rebalance_rendezvous': list(rebalance_rendezvous),
+        'stream_roles': [dict(
+            gpu_id=int(dev.index), compute=int(operator_streams[rank].cuda_stream),
+            d2d_receive=int(copy_streams[rank].cuda_stream),
+            d2d_send=int(send_h.cuda_stream if dev == device_h else copy_streams[rank].cuda_stream))
+            for rank, dev in enumerate(reverse_devices)],
         'segment_slots_initial': int(slot_state['initial']),
         'segment_slots_final': int(slot_state['active']),
         'segment_slots_max': int(slot_state['maximum']),
         'segment_slots_adaptive': bool(adaptive_scheduling and prefetch),
         'segment_slot_changes': list(slot_state['changes']),
+        'segment_slot_policy_history': list(slot_policy_history),
+        'segment_slot_service_model': 'r_decode_replay_and_local_operators',
+        'checkpoint_prefetch_slots': checkpoint_slot_count,
+        'checkpoint_prefetch_ahead': prefetch_state['ahead'],
+        'checkpoint_prefetch_changes': list(prefetch_state['changes']),
+        'checkpoint_prefetch_warmup_s': float(prefetch_warmup_s),
         'estimated_slot_bytes': int(slot_state['estimated_slot_bytes']),
         'slot_memory_budget_bytes': int(slot_state['memory_budget_bytes']),
         'segment_count': int(len(segments)),
@@ -12142,9 +13180,13 @@ def flow_imb_memory_pipeline(
         'producer': {
             'wall': _metric_summary(producer_records, 'producer_wall_s'),
             'recompute': _metric_summary(producer_records, 'recompute_wall_s'),
+            'h_prepare_gpu': _metric_summary(producer_records, 'h_prepare_gpu_s'),
+            'h_gpu_cycle': _metric_summary(producer_records, 'h_gpu_cycle_s'),
+            'r_post_h_gpu_gap': _metric_summary(producer_records, 'r_post_h_gpu_gap_s'),
             'd2d_submit': _metric_summary(producer_records, 'd2d_submit_wall_s'),
         },
         'consumer': _metric_summary(consumer_records, 'consumer_wall_s'),
+        'consumer_gpu': consumer_gpu_times,
         'queue_full_puts': int(telemetry['queue_full_puts']),
         'queue_empty_gets': int(telemetry['queue_empty_gets']),
         'producer_credit_waits': int(telemetry['producer_credit_waits']),
@@ -12175,8 +13217,29 @@ def flow_imb_memory_pipeline(
         'flow_grid_generated': bool(generated_grid),
         'flow_termination_reason': flow_termination_reason,
         'checkpoint_storage': 'cpu', 'checkpoint_count': len(checkpoints),
-        'initialization': 'gpu_direct',
-        'live_state_device': str(device_n),
+        'initialization': 'gpu_per_device',
+        'initialization_metadata': initialization_metadata,
+        'hamiltonian_initialization_device': str(device_h),
+        'live_state_devices': [str(dev) for dev in forward_devices],
+        'gpu_topology': gpu_topology,
+        'reverse_operator_gpu_ids': [int(dev.index) for dev in reverse_devices],
+        'reverse_initial_batch_ranges': [list(pair) for pair in reverse_ranges],
+        'reverse_batch_ranges': [list(pair) for pair in reverse_ranges],
+        'reverse_batch_sizes': [int(state[0].shape[0]) for state in operator_states],
+        'reverse_batch_site_ids': [ids.cpu().numpy().tolist() for ids in operator_site_ids],
+        'reverse_h_recompute_gpu_id': int(device_h.index),
+        'reverse_h_recompute_gpu_rank': int(reverse_devices.index(device_h)),
+        'reverse_h_gpu_operator_count': int(operator_states[reverse_devices.index(device_h)][0].shape[0]),
+        'reverse_h_gpu_handles_operators': bool(
+            operator_states[reverse_devices.index(device_h)][0].shape[0] > 0),
+        'reverse_h_recompute_short_first_segment': reverse_h_recompute_short_first_segment,
+        'reverse_h_recompute_short_latest': reverse_h_recompute_short,
+        'reverse_h_batch_migrated': bool(reverse_h_batch_migrated),
+        'reverse_migration_decided': bool(reverse_migration_done),
+        'reverse_operator_rebalance_history': [dict(record)
+                                               for record in reverse_rebalance_history],
+        'reverse_operator_scheduling_policy': load_balancer.policy,
+        'reverse_scheme': 'h_recompute_with_conditional_operator_batch',
         'flow_grid_storage': 'cpu_control',
         'async_checkpoint_d2h': async_checkpoint_d2h,
         'checkpoint_d2h': 'async_pinned_queue' if async_checkpoint_d2h else 'sync_pageable',
@@ -12193,6 +13256,8 @@ def flow_imb_memory_pipeline(
         'compression_cpu_pending_peak_bytes': checkpoint_writer.cpu_pending_peak_bytes,
         'compression_d2d_bytes': checkpoint_writer.compression_d2d_bytes,
         'compression_calibration': checkpoint_writer.calibrations,
+        'compression_snapshot_gpu_peak_bytes': checkpoint_writer.snapshot_gpu_peak_bytes,
+        'checkpoint_writer_metrics': checkpoint_writer.telemetry(),
         'compression_parameters': dict(eps=compression_eps, atol=compression_atol,
                                        rtol=compression_rtol, max_rank=compression_max_rank,
                                        oversample=compression_oversample, niter=compression_niter,
@@ -12203,27 +13268,52 @@ def flow_imb_memory_pipeline(
             step=c.step, format=c.kind, bytes=c.nbytes, device=c.compression_device,
             max_abs_error=c.max_abs_error, max_scaled_error=c.max_scaled_error,
             relative_fro_error=c.relative_fro_error, fallback=c.fallback,
+            selection_policy=c.selection_policy, candidates=list(c.candidates),
             rank=int(c.tensors[2].numel()) if c.kind == 'rsvd' else None,
         ) for c in checkpoints],
         'segment_trajectory_max_bytes': max_segment_points * per_h,
         'replay_max_points': replay_max_points,
         'replay_steps': sum(replay_counts),
+        'h_recompute_steps': solves['recompute_h'],
+        'h_recompute_steps_saved': sum(replay_counts) - solves['recompute_h'],
+        'reverse_compute_policy': 'serial_decode_recompute_local_operators',
+        'reverse_dispatch_policy': 'per_gpu_fifo_local_dependencies',
+        'per_segment_global_barrier': False,
+        'checkpoint_boundary_policy': 'reuse_saved_right_anchors',
+        # Per-segment reverse timing is retained separately from the aggregate
+        # telemetry summary so scheduling decisions can be inspected after a
+        # run without rerunning the simulation.
+        'reverse_segment_records': [dict(record) for record in consumer_records],
         'pinned_staging_bytes': staging_peak['host'],
         'gpu_staging_bytes': staging_peak['gpu'],
         'segment_slots': int(slot_state['active']),
+        'checkpoint_prefetch_slots': checkpoint_slot_count,
         'segment_slots_initial': int(slot_state['initial']),
         'segment_slots_max': int(slot_state['maximum']),
         'adaptive_scheduling': bool(adaptive_scheduling),
         'adaptive_window': int(adaptive_window),
         'adaptive_memory_fraction': float(adaptive_memory_fraction),
         'adaptive_hysteresis': float(adaptive_hysteresis),
-        'gpu_ids': list(ids), 'batch_size': batch_size,
+        'gpu_ids': list(ids),
+        'forward_gpu_ids': [int(i) for i in forward_ids],
+        'forward_batch_ranges': [list(pair) for pair in forward_ranges],
+        'forward_batch_sizes': [int(hi - lo) for lo, hi in forward_ranges],
+        'forward_sampling_owner': int(forward_owner_device.index),
+        'forward_sampling_owner_rank': int(owner_rank),
+        'forward_scheme': 'replicated_dynamic_H_operator_batch_split',
         'rtol': rtol, 'atol': atol, 'prefetch': bool(prefetch),
+        'ode_error_control': ode_error_control,
+        'ode_error_control_retry': None,
+        'check_operator_finite': check_operator_finite,
+        'check_backward_h': check_backward_h,
+        'physical_time_scheme': 'per_gpu_vectorized_real_imag',
         'solver': solver, 'substeps': substeps,
         'reverse_max_step': reverse_max_step,
-        'backward_h_check_passed': True,
-        'h_step_roundtrip_max_abs': float(h_error),
-        'h_step_roundtrip_max_scaled': float(h_scaled_error),
+        'reverse_grid_mode': ('input_grid' if reverse_max_step is None
+                              else 'explicit_subdivision'),
+        'backward_h_check_passed': True if check_backward_h else None,
+        'h_step_roundtrip_max_abs': float(h_error) if check_backward_h else None,
+        'h_step_roundtrip_max_scaled': float(h_scaled_error) if check_backward_h else None,
         'flow_mode': 'coupled_dynamic',
         'reverse_anchor': 'each_step_right_endpoint',
         'reverse_h_policy': 'recomputed_trajectory_anchor_discard_integrated_h',
@@ -12241,26 +13331,46 @@ def flow_imb_memory_pipeline(
         },
     }
     if diagnostics:
-        h_roundtrip = float(h_error)
         output['diagnostics'] = {
-            'h_step_roundtrip_max_abs': h_roundtrip,
-            'recompute_endpoint_max_abs': float(recompute_error),
-            'backward_h_check_passed': True,
-            'h_step_roundtrip_max_scaled': float(h_scaled_error),
+            'check_backward_h': check_backward_h,
+            'h_step_roundtrip_max_abs': output['h_step_roundtrip_max_abs'],
+            # Saved endpoints are reused rather than recomputed. Do not report
+            # an identically zero difference as a measured accuracy check.
+            'recompute_endpoint_max_abs': None,
+            'recompute_endpoint_check': 'not_applicable_saved_endpoints_reused',
+            'backward_h_check_passed': output['backward_h_check_passed'],
+            'h_step_roundtrip_max_scaled': output['h_step_roundtrip_max_scaled'],
+            'h_saved_boundary_max_abs': (max((row['h_saved_boundary_max_abs']
+                for row in consumer_records), default=0.0) if check_backward_h else None),
+            'h_replay_interior_max_abs': (max((row['h_replay_interior_max_abs']
+                for row in consumer_records), default=0.0) if check_backward_h else None),
         }
         if float(t_val) == 0.0:
-            expected_op2 = torch.zeros_like(op2)
-            expected_idx = torch.arange(n, device=device_n)
-            expected_op2[expected_idx, expected_idx, expected_idx] = 1.0
-            output['diagnostics']['operator_roundtrip_max_abs'] = max(
-                float((op2 - expected_op2).abs().max()),
-                float(op4.abs().max()),
-                float(op2i.abs().max()), float(op4i.abs().max()))
+            operator_error = 0.0
+            for rank, state in enumerate(operator_states):
+                lo, hi = reverse_ranges[rank]
+                dev = reverse_devices[rank]
+                expected_local = torch.zeros_like(state[0])
+                expected_idx = operator_site_ids[rank]
+                local_rows = torch.arange(expected_idx.numel(), device=dev)
+                expected_local[local_rows, expected_idx, expected_idx] = 1.0
+                operator_error = max(
+                    operator_error,
+                    float((state[0] - expected_local).abs().max()),
+                    float(state[1].abs().max()), float(state[2].abs().max()),
+                    float(state[3].abs().max()))
+            output['diagnostics']['operator_roundtrip_max_abs'] = operator_error
     if return_operators:
+        all_site_ids = np.concatenate([ids.cpu().numpy() for ids in operator_site_ids])
+        order = np.argsort(all_site_ids)
         output['operators'] = {
             'forward2': forward_ops[0], 'forward4': forward_ops[1],
-            'backward2': torch.complex(op2, op2i).cpu().numpy(),
-            'backward4': torch.complex(op4, op4i).cpu().numpy(),
+            'backward2': np.concatenate([
+                torch.complex(state[0], state[2]).cpu().numpy()
+                for state in operator_states], axis=0)[order],
+            'backward4': np.concatenate([
+                torch.complex(state[1], state[3]).cpu().numpy()
+                for state in operator_states], axis=0)[order],
         }
     for dev in devices:
         torch.cuda.synchronize(dev)
@@ -12273,6 +13383,38 @@ def flow_imb_memory_pipeline(
     output['peak_memory_bytes'] = max(peak_allocated.values(), default=0)
     return output
 
+
+# Keep the normal call path in the implementation above, but make the default
+# H-only controller recoverable. A non-finite operator means that the chosen
+# H-only schedule was not safe for this problem; restart the complete run with
+# the joint norm so no partially evolved state is reused.
+_flow_imb_memory_pipeline_impl = flow_imb_memory_pipeline
+
+
+@functools.wraps(_flow_imb_memory_pipeline_impl)
+def flow_imb_memory_pipeline(*args, retry_joint_on_failure=True, **kwargs):
+    requested_mode = str(kwargs.get('ode_error_control', 'hamiltonian')).lower()
+    if (not retry_joint_on_failure or requested_mode != 'hamiltonian' or
+            not kwargs.get('check_operator_finite', False)):
+        return _flow_imb_memory_pipeline_impl(*args, **kwargs)
+    try:
+        return _flow_imb_memory_pipeline_impl(*args, **kwargs)
+    except _FlowOperatorNonFiniteError:
+        # The implementation synchronizes and joins its worker threads during
+        # exception unwinding. Drop cached blocks before rebuilding all state.
+        if torch is not None and torch.cuda.is_available():
+            try:
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+        retry_kwargs = dict(kwargs)
+        retry_kwargs['ode_error_control'] = 'joint'
+        print("[memory joint] nonfinite operator detected; restarting with "
+              "ode_error_control='joint'", flush=True)
+        result = _flow_imb_memory_pipeline_impl(*args, **retry_kwargs)
+        result['ode_error_control_retry'] = 'joint'
+        return result
 
 
 def flow_imb_baseline_dynamic(

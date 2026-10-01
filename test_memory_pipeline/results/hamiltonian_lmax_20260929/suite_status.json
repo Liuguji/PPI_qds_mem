@@ -1,0 +1,23 @@
+{
+  "state": "failed",
+  "supervisor_pid": 2238442,
+  "started_at": 1790658369.8886652,
+  "completed": [
+    {
+      "name": "harness_validation",
+      "returncode": 1,
+      "completed_at": 1790661193.618706
+    }
+  ],
+  "active": null,
+  "sizes": [
+    25,
+    36,
+    49
+  ],
+  "lmax_values": [
+    1000.0,
+    3000.0
+  ],
+  "heartbeat_at": 1790661193.6187117
+}

@@ -1,0 +1,304 @@
+{
+  "passed": true,
+  "gpu_ids": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "scipy_max_absolute_errors": {
+    "H0_diag": 1.660802195058153e-05,
+    "Hint": 8.734741215737918e-07,
+    "forward2": 3.8947881275674945e-06,
+    "forward4": 4.269307516627935e-08,
+    "backward2": 7.621586480266451e-06,
+    "backward4": 5.706227796699288e-08
+  },
+  "cases": [
+    {
+      "name": "roundtrip",
+      "imbalance": 0.9999985694885254,
+      "diagnostics": {
+        "check_backward_h": true,
+        "h_step_roundtrip_max_abs": 7.748603820800781e-06,
+        "recompute_endpoint_max_abs": null,
+        "recompute_endpoint_check": "not_applicable_saved_endpoints_reused",
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 34.917667388916016,
+        "h_saved_boundary_max_abs": 5.245208740234375e-06,
+        "h_replay_interior_max_abs": 7.748603820800781e-06,
+        "operator_roundtrip_max_abs": 8.463859558105469e-06
+      },
+      "elapsed_s": 7.155788250267506,
+      "checkpoint_steps": [
+        0,
+        2,
+        4,
+        6,
+        8,
+        10,
+        12
+      ],
+      "ode_solves": {
+        "forward_joint": 48,
+        "recompute_h": 6,
+        "backward_joint": 48
+      }
+    },
+    {
+      "name": "complex_time",
+      "imbalance": 0.9986904263496399,
+      "diagnostics": {
+        "check_backward_h": true,
+        "h_step_roundtrip_max_abs": 7.748603820800781e-06,
+        "recompute_endpoint_max_abs": null,
+        "recompute_endpoint_check": "not_applicable_saved_endpoints_reused",
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 34.917667388916016,
+        "h_saved_boundary_max_abs": 5.245208740234375e-06,
+        "h_replay_interior_max_abs": 7.748603820800781e-06
+      },
+      "elapsed_s": 4.563077986240387,
+      "checkpoint_steps": [
+        0,
+        2,
+        4,
+        6,
+        8,
+        10,
+        12
+      ],
+      "ode_solves": {
+        "forward_joint": 48,
+        "recompute_h": 6,
+        "backward_joint": 48
+      }
+    },
+    {
+      "name": "synchronous_copy",
+      "imbalance": 0.9986904263496399,
+      "diagnostics": {
+        "check_backward_h": true,
+        "h_step_roundtrip_max_abs": 7.748603820800781e-06,
+        "recompute_endpoint_max_abs": null,
+        "recompute_endpoint_check": "not_applicable_saved_endpoints_reused",
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 34.917667388916016,
+        "h_saved_boundary_max_abs": 5.245208740234375e-06,
+        "h_replay_interior_max_abs": 7.748603820800781e-06
+      },
+      "elapsed_s": 5.301053404808044,
+      "checkpoint_steps": [
+        0,
+        2,
+        4,
+        6,
+        8,
+        10,
+        12
+      ],
+      "ode_solves": {
+        "forward_joint": 48,
+        "recompute_h": 6,
+        "backward_joint": 48
+      }
+    },
+    {
+      "name": "synchronous_checkpoint_d2h",
+      "imbalance": 0.9986904263496399,
+      "diagnostics": {
+        "check_backward_h": true,
+        "h_step_roundtrip_max_abs": 7.748603820800781e-06,
+        "recompute_endpoint_max_abs": null,
+        "recompute_endpoint_check": "not_applicable_saved_endpoints_reused",
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 34.917667388916016,
+        "h_saved_boundary_max_abs": 5.245208740234375e-06,
+        "h_replay_interior_max_abs": 7.748603820800781e-06
+      },
+      "elapsed_s": 5.140918672084808,
+      "checkpoint_steps": [
+        0,
+        2,
+        4,
+        6,
+        8,
+        10,
+        12
+      ],
+      "ode_solves": {
+        "forward_joint": 48,
+        "recompute_h": 6,
+        "backward_joint": 48
+      }
+    },
+    {
+      "name": "one_step_checkpoints",
+      "imbalance": 0.9986904263496399,
+      "diagnostics": {
+        "check_backward_h": true,
+        "h_step_roundtrip_max_abs": 7.748603820800781e-06,
+        "recompute_endpoint_max_abs": null,
+        "recompute_endpoint_check": "not_applicable_saved_endpoints_reused",
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 34.917667388916016,
+        "h_saved_boundary_max_abs": 7.748603820800781e-06,
+        "h_replay_interior_max_abs": 0.0
+      },
+      "elapsed_s": 5.126125693321228,
+      "checkpoint_steps": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12
+      ],
+      "ode_solves": {
+        "forward_joint": 48,
+        "recompute_h": 0,
+        "backward_joint": 48
+      }
+    },
+    {
+      "name": "one_segment",
+      "imbalance": 0.9986904263496399,
+      "diagnostics": {
+        "check_backward_h": true,
+        "h_step_roundtrip_max_abs": 7.748603820800781e-06,
+        "recompute_endpoint_max_abs": null,
+        "recompute_endpoint_check": "not_applicable_saved_endpoints_reused",
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 34.917667388916016,
+        "h_saved_boundary_max_abs": 2.9802322387695312e-06,
+        "h_replay_interior_max_abs": 7.748603820800781e-06
+      },
+      "elapsed_s": 4.039411410689354,
+      "checkpoint_steps": [
+        0,
+        12
+      ],
+      "ode_solves": {
+        "forward_joint": 48,
+        "recompute_h": 11,
+        "backward_joint": 48
+      }
+    },
+    {
+      "name": "single_gpu",
+      "imbalance": 0.9986904263496399,
+      "diagnostics": {
+        "check_backward_h": true,
+        "h_step_roundtrip_max_abs": 7.748603820800781e-06,
+        "recompute_endpoint_max_abs": null,
+        "recompute_endpoint_check": "not_applicable_saved_endpoints_reused",
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 34.917667388916016,
+        "h_saved_boundary_max_abs": 5.245208740234375e-06,
+        "h_replay_interior_max_abs": 7.748603820800781e-06
+      },
+      "elapsed_s": 1.8012819066643715,
+      "checkpoint_steps": [
+        0,
+        2,
+        4,
+        6,
+        8,
+        10,
+        12
+      ],
+      "ode_solves": {
+        "forward_joint": 12,
+        "recompute_h": 6,
+        "backward_joint": 12
+      }
+    },
+    {
+      "name": "fixed_rk4",
+      "imbalance": 0.9986891150474548,
+      "diagnostics": {
+        "check_backward_h": true,
+        "h_step_roundtrip_max_abs": 7.450580596923828e-09,
+        "recompute_endpoint_max_abs": null,
+        "recompute_endpoint_check": "not_applicable_saved_endpoints_reused",
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 0.22212468087673187,
+        "h_saved_boundary_max_abs": 7.450580596923828e-09,
+        "h_replay_interior_max_abs": 7.450580596923828e-09
+      },
+      "elapsed_s": 8.517070546746254,
+      "checkpoint_steps": [
+        0,
+        2,
+        4,
+        6,
+        8,
+        10,
+        12
+      ],
+      "ode_solves": {
+        "forward_joint": 48,
+        "recompute_h": 6,
+        "backward_joint": 48
+      }
+    },
+    {
+      "name": "already_diagonal",
+      "imbalance": 1.0,
+      "diagnostics": {
+        "check_backward_h": true,
+        "h_step_roundtrip_max_abs": 0.0,
+        "recompute_endpoint_max_abs": null,
+        "recompute_endpoint_check": "not_applicable_saved_endpoints_reused",
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 0.0,
+        "h_saved_boundary_max_abs": 0.0,
+        "h_replay_interior_max_abs": 0.0,
+        "operator_roundtrip_max_abs": 0.0
+      },
+      "elapsed_s": 0.6498555317521095,
+      "checkpoint_steps": [
+        0
+      ],
+      "ode_solves": {
+        "forward_joint": 0,
+        "recompute_h": 0,
+        "backward_joint": 0
+      }
+    },
+    {
+      "name": "zero_intervals",
+      "imbalance": 1.0,
+      "diagnostics": {
+        "check_backward_h": true,
+        "h_step_roundtrip_max_abs": 0.0,
+        "recompute_endpoint_max_abs": null,
+        "recompute_endpoint_check": "not_applicable_saved_endpoints_reused",
+        "backward_h_check_passed": true,
+        "h_step_roundtrip_max_scaled": 0.0,
+        "h_saved_boundary_max_abs": 0.0,
+        "h_replay_interior_max_abs": 0.0,
+        "operator_roundtrip_max_abs": 0.0
+      },
+      "elapsed_s": 0.6182991340756416,
+      "checkpoint_steps": [
+        0
+      ],
+      "ode_solves": {
+        "forward_joint": 0,
+        "recompute_h": 0,
+        "backward_joint": 0
+      }
+    }
+  ],
+  "worker_error_propagation": true,
+  "consumer_error_propagation": true,
+  "replay_memory_limit": true
+}

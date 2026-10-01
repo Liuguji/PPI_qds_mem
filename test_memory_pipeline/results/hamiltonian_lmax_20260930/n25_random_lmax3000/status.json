@@ -1,0 +1,15 @@
+{
+  "state": "failed",
+  "pid": 2472392,
+  "forward": {
+    "phase": "forward_complete",
+    "step": 9765,
+    "flow_time": 2116.1256888917405,
+    "h2_offdiag_max": 0.000999509822577238,
+    "converged": true,
+    "elapsed_s": 7467.994760416448
+  },
+  "elapsed_s": 7482.124103821814,
+  "error": "Traceback (most recent call last):\n  File \"/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_memory_pipeline/results/hamiltonian_lmax_20260930/sources/project_code/core/diag_routines/spinless_fermion copy.py\", line 12479, in _producer\n    local_result = _consume_operator_segment(\n  File \"/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_memory_pipeline/results/hamiltonian_lmax_20260930/sources/project_code/core/diag_routines/spinless_fermion copy.py\", line 12610, in _consume_operator_segment\n    result = _solve(\n  File \"/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_memory_pipeline/results/hamiltonian_lmax_20260930/sources/project_code/core/diag_routines/spinless_fermion copy.py\", line 11861, in _solve\n    solution = torch_odeint(rhs, state, times, rtol=rtol, atol=atol,\n  File \"/root/miniconda3/envs/qds_venv_torch/lib/python3.10/site-packages/torchdiffeq/_impl/odeint.py\", line 77, in odeint\n    solution = solver.integrate(t)\n  File \"/root/miniconda3/envs/qds_venv_torch/lib/python3.10/site-packages/torchdiffeq/_impl/solvers.py\", line 30, in integrate\n    solution[i] = self._advance(t[i])\n  File \"/root/miniconda3/envs/qds_venv_torch/lib/python3.10/site-packages/torchdiffeq/_impl/rk_common.py\", line 194, in _advance\n    self.rk_state = self._adaptive_step(self.rk_state)\n  File \"/root/miniconda3/envs/qds_venv_torch/lib/python3.10/site-packages/torchdiffeq/_impl/rk_common.py\", line 228, in _adaptive_step\n    assert t0 + dt > t0, 'underflow in dt {}'.format(dt.item())\nAssertionError: underflow in dt nan\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_memory_pipeline/results/hamiltonian_lmax_20260930/sources/experiment.py\", line 149, in worker\n    result = flow.flow_imb_memory_pipeline(n, ham, grid, len(grid), model['cutoff'],\n  File \"/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_memory_pipeline/results/hamiltonian_lmax_20260930/sources/project_code/core/diag_routines/spinless_fermion copy.py\", line 13399, in flow_imb_memory_pipeline\n    return _flow_imb_memory_pipeline_impl(*args, **kwargs)\n  File \"/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_memory_pipeline/results/hamiltonian_lmax_20260930/sources/project_code/core/diag_routines/spinless_fermion copy.py\", line 13022, in flow_imb_memory_pipeline\n    raise RuntimeError('Hamiltonian recomputation worker failed') from packet\nRuntimeError: Hamiltonian recomputation worker failed\n",
+  "failed_at": 1790745387.39977
+}

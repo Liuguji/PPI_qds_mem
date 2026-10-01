@@ -1,0 +1,41 @@
+{
+  "n": 25,
+  "model": {
+    "qmax": 10000,
+    "lmax": 1000.0,
+    "cutoff": 0.001,
+    "L": 5,
+    "dim": 2,
+    "dis": 1.0,
+    "dis_type": "linear",
+    "J": 1.0,
+    "delta": 0.1,
+    "seed": 42
+  },
+  "t_val": 0.0,
+  "parameter_mode": "saved_case",
+  "parameter_source": "/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_imb/datas/cpu_0/dim_2/L_5/dis_type_linear/dis_1/J_1/delta_0.1/seed_42/lmax_1000/qmax_10000/cutoff_0.001/20260623_191857.json",
+  "parameter_reference_n": 25,
+  "saved_cpu_source": "/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_imb/datas/cpu_0/dim_2/L_5/dis_type_linear/dis_1/J_1/delta_0.1/seed_42/lmax_1000/qmax_10000/cutoff_0.001/20260623_191857.json",
+  "gpu_ids": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "variant": "after",
+  "full_flow": false,
+  "grid_points": 10000,
+  "grid_sha256": "a8ad0eb4f3f99326cce20a67e615f210dff8caadd57b3ebf71e2324843cdc5db",
+  "ckpt_step": 80,
+  "solver": "dopri5",
+  "rtol": 1e-06,
+  "atol": 1e-06,
+  "compression": "auto",
+  "flow_source_sha256": "64d28993bd1b2175afdcfe13629f60dfd3a354c6ff800cbe97ca80e8dd7318a5",
+  "compression_source_sha256": "b5f954d22fc2196469b027ab8e0910c7b53df8397a5d4320bc6a2f9d577a9711",
+  "python": "/root/miniconda3/envs/qds_venv_torch/bin/python",
+  "started_at": 1790653984.3286808,
+  "cpu_flow_executed": false,
+  "validation_only": false
+}

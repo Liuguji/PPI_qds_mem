@@ -1,0 +1,22 @@
+{
+  "state": "complete",
+  "supervisor_pid": 2138877,
+  "started_at": 1790609246.3031425,
+  "plan": [
+    {
+      "n": 49,
+      "name": "n49_4gpu_slots2"
+    }
+  ],
+  "completed": [
+    {
+      "n": 49,
+      "name": "n49_4gpu_slots2",
+      "returncode": 0,
+      "completed_at": 1790614622.95913
+    }
+  ],
+  "active": null,
+  "heartbeat_at": 1790614607.7398837,
+  "completed_at": 1790614622.9600363
+}

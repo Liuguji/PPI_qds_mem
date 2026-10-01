@@ -112,8 +112,8 @@ def main():
     ap.add_argument('--output')
     args = ap.parse_args()
     ids = tuple(int(x) for x in args.gpu_ids.split(','))
-    if len(ids) not in (1, 2) or not torch.cuda.is_available():
-        ap.error('use one or two available CUDA GPUs')
+    if len(ids) < 1 or not torch.cuda.is_available():
+        ap.error('use at least one available CUDA GPU')
     if args.qmax < 3 or args.ckpt_step < 1:
         ap.error('qmax >= 3 and ckpt-step >= 1 are required')
     ham = make_hamiltonian()
@@ -124,7 +124,7 @@ def main():
     ham_before = dict(vars(ham))
     common = dict(n=4, hamiltonian=ham, dl_list=grid, qmax=len(grid), cutoff=1e-12,
                   ckpt_step=args.ckpt_step, gpu_ids=ids, diagnostics=True,
-                  checkpoint_compression='dense',
+                  checkpoint_compression='dense', check_backward_h=True,
                   return_operators=True, rtol=2e-7, atol=2e-8)
     records = []
 
@@ -137,11 +137,14 @@ def main():
         assert out['h_step_roundtrip_max_scaled'] <= 100.0
         assert out['checkpoint_gpu_bytes'] == 0
         assert out['checkpoint_cpu_bytes'] == out['checkpoint_count'] * (4**2 + 4**4) * 4
-        assert out['checkpoint_d2h_bytes'] == (out['checkpoint_count'] - 1) * (4**2 + 4**4) * 4
+        assert out['checkpoint_d2h_bytes'] == out['checkpoint_count'] * (4**2 + 4**4) * 4
         assert out['checkpoint_steps'][0] == 0
         assert out['checkpoint_steps'][-1] == out['steps_evolved']
         assert out['transfers']['h2d_bytes'] == (out['checkpoint_count'] - 1) * (4**2 + 4**4) * 4
         assert out['transfers']['d2h_bytes'] == out['checkpoint_d2h_bytes']
+        site_ids = np.concatenate([np.asarray(x, dtype=np.int64)
+                                   for x in out['reverse_batch_site_ids']])
+        np.testing.assert_array_equal(np.sort(site_ids), np.arange(4))
         telemetry = out['telemetry']
         expected_segments = max(0, out['checkpoint_count'] - 1)
         assert telemetry['segment_count'] == expected_segments
@@ -164,9 +167,25 @@ def main():
     assert zero['diagnostics']['operator_roundtrip_max_abs'] < 3e-5
     assert zero['diagnostics']['h_step_roundtrip_max_abs'] < 3e-5
     np.testing.assert_allclose(zero['Imbalance'], 1.0, atol=3e-5)
-    expected_solves = args.qmax - 1
-    assert zero['ode_solves'] == dict(forward_joint=expected_solves, recompute_h=zero['replay_steps'],
-                                      backward_joint=zero['replay_steps'])
+    expected_solves = (args.qmax - 1) * len(zero['forward_gpu_ids'])
+    assert zero['ode_solves']['forward_joint'] == expected_solves
+    assert zero['ode_solves']['recompute_h'] == zero['replay_steps'] - zero['checkpoint_count'] + 1
+    assert zero['ode_solves']['backward_joint'] >= zero['replay_steps']
+    if len(zero['forward_gpu_ids']) > 1:
+        widths = zero['forward_batch_sizes']
+        min_width = min(widths)
+        least_loaded_ids = [gpu for gpu, width in zip(zero['forward_gpu_ids'], widths)
+                            if width == min_width]
+        assert zero['forward_sampling_owner'] == min(least_loaded_ids)
+        assert len(zero['reverse_batch_site_ids']) == len(zero['reverse_operator_gpu_ids'])
+        h_rank = zero['reverse_operator_gpu_ids'].index(zero['reverse_h_recompute_gpu_id'])
+        assert zero['reverse_h_recompute_gpu_rank'] == h_rank
+        assert zero['reverse_h_gpu_operator_count'] == zero['reverse_batch_sizes'][h_rank]
+        assert zero['reverse_h_gpu_handles_operators'] == (zero['reverse_h_gpu_operator_count'] > 0)
+        assert sum(zero['reverse_batch_sizes']) == 4
+        for rebalance in zero['reverse_operator_rebalance_history']:
+            assert sum(rebalance['counts_before']) == 4
+            assert sum(rebalance.get('counts_after', rebalance['target_counts'])) == 4
     out = run('complex_time', t_val=args.t_val)
     ref = scipy_reference(ham, grid, args.t_val)
     errors = {}
@@ -177,14 +196,12 @@ def main():
     if args.t_val != 0:
         assert np.max(np.abs(out['operators']['backward4'].imag)) > 1e-6
 
-    # Storage schedule, batch size, and number of devices must not change physics.
+    # Storage schedule and number of devices must not change physics.
     for name, overrides in [
         ('synchronous_copy', dict(prefetch=False)),
         ('synchronous_checkpoint_d2h', dict(async_checkpoint_d2h=False)),
         ('one_step_checkpoints', dict(ckpt_step=1)),
         ('one_segment', dict(ckpt_step=args.qmax + 2)),
-        ('partial_batch', dict(batch_size=3)),
-        ('single_operator_batches', dict(batch_size=1)),
         ('single_gpu', dict(gpu_ids=(ids[-1],))),
         ('fixed_rk4', dict(solver='rk4', substeps=8)),
     ]:

@@ -1,0 +1,75 @@
+{
+  "config": {
+    "n": 25,
+    "model": {
+      "qmax": 10000,
+      "lmax": 1000.0,
+      "cutoff": 0.001,
+      "L": 5,
+      "dim": 2,
+      "dis": 1.0,
+      "dis_type": "linear",
+      "J": 1.0,
+      "delta": 0.1,
+      "seed": 42
+    },
+    "t_val": 0.0,
+    "parameter_mode": "saved_case",
+    "parameter_source": "/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_imb/datas/cpu_0/dim_2/L_5/dis_type_linear/dis_1/J_1/delta_0.1/seed_42/lmax_1000/qmax_10000/cutoff_0.001/20260623_191857.json",
+    "parameter_reference_n": 25,
+    "saved_cpu_source": "/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_imb/datas/cpu_0/dim_2/L_5/dis_type_linear/dis_1/J_1/delta_0.1/seed_42/lmax_1000/qmax_10000/cutoff_0.001/20260623_191857.json",
+    "gpu_ids": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "variant": "before",
+    "full_flow": false,
+    "grid_points": 17,
+    "grid_sha256": "1ca3dfbfb32371c3170843471e9afd2594cbbbeb7ef1baa76947052061b54411",
+    "ckpt_step": 80,
+    "solver": "dopri5",
+    "rtol": 1e-06,
+    "atol": 1e-06,
+    "compression": "auto",
+    "flow_source_sha256": "64d28993bd1b2175afdcfe13629f60dfd3a354c6ff800cbe97ca80e8dd7318a5",
+    "compression_source_sha256": "c851c7903b9e90af136dd321564da57f2a98f9c42de26ff6a336252b4f13dde8",
+    "python": "/root/miniconda3/envs/qds_venv_torch/bin/python",
+    "started_at": 1790653277.797202,
+    "cpu_flow_executed": false,
+    "validation_only": true
+  },
+  "wall_s": 2.055494748055935,
+  "forward": {
+    "phase": "forward_complete",
+    "step": 16,
+    "flow_time": 0.0010223531986197697,
+    "h2_offdiag_max": 0.9999834299087524,
+    "converged": false,
+    "elapsed_s": 2.052542619407177
+  },
+  "writer": {
+    "checkpoint_count": 2,
+    "checkpoint_payload_sha256": "8c9218c845d1ee474cd89b573477c3271843e373a4c094c54941b207d1012fc1",
+    "add_wall_s": 0.001109689474105835,
+    "add_p95_s": 0.0008063152432441712,
+    "finish_drain_s": 0.021973125636577606,
+    "residence_mean_s": 0.6428657323122025,
+    "residence_p95_s": 1.2014253459870814,
+    "encode_wall_sum_s": 0.03377795219421387,
+    "d2h_gpu_sum_s": 0.00021164800226688386,
+    "snapshot_gpu_peak_bytes": 3130000,
+    "pinned_peak_bytes": 50888,
+    "metrics": {
+      "policy": "before_background_drain",
+      "queue_capacity": 2
+    }
+  },
+  "peak_allocated_bytes": {
+    "0": 295889920,
+    "1": 273747456,
+    "2": 252772864,
+    "3": 273268736
+  }
+}

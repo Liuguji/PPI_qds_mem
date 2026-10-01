@@ -1,0 +1,123 @@
+{
+  "config": {
+    "n": 25,
+    "model": {
+      "qmax": 10000,
+      "lmax": 1000.0,
+      "cutoff": 0.001,
+      "L": 5,
+      "dim": 2,
+      "dis": 1.0,
+      "dis_type": "linear",
+      "J": 1.0,
+      "delta": 0.1,
+      "seed": 42
+    },
+    "t_val": 0.0,
+    "parameter_mode": "saved_case",
+    "parameter_source": "/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_imb/datas/cpu_0/dim_2/L_5/dis_type_linear/dis_1/J_1/delta_0.1/seed_42/lmax_1000/qmax_10000/cutoff_0.001/20260623_191857.json",
+    "parameter_reference_n": 25,
+    "saved_cpu_source": "/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_imb/datas/cpu_0/dim_2/L_5/dis_type_linear/dis_1/J_1/delta_0.1/seed_42/lmax_1000/qmax_10000/cutoff_0.001/20260623_191857.json",
+    "gpu_ids": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "variant": "after",
+    "full_flow": false,
+    "grid_points": 17,
+    "grid_sha256": "1ca3dfbfb32371c3170843471e9afd2594cbbbeb7ef1baa76947052061b54411",
+    "ckpt_step": 80,
+    "solver": "dopri5",
+    "rtol": 1e-06,
+    "atol": 1e-06,
+    "compression": "auto",
+    "flow_source_sha256": "64d28993bd1b2175afdcfe13629f60dfd3a354c6ff800cbe97ca80e8dd7318a5",
+    "compression_source_sha256": "b5f954d22fc2196469b027ab8e0910c7b53df8397a5d4320bc6a2f9d577a9711",
+    "python": "/root/miniconda3/envs/qds_venv_torch/bin/python",
+    "started_at": 1790653300.46974,
+    "cpu_flow_executed": false,
+    "validation_only": true
+  },
+  "wall_s": 2.43256638944149,
+  "forward": {
+    "phase": "forward_complete",
+    "step": 16,
+    "flow_time": 0.0010223531986197697,
+    "h2_offdiag_max": 0.9999834299087524,
+    "converged": false,
+    "elapsed_s": 2.429281547665596
+  },
+  "writer": {
+    "checkpoint_count": 2,
+    "checkpoint_payload_sha256": "8c9218c845d1ee474cd89b573477c3271843e373a4c094c54941b207d1012fc1",
+    "add_wall_s": 0.001721024513244629,
+    "add_p95_s": 0.001300153136253357,
+    "finish_drain_s": 0.022895053029060364,
+    "residence_mean_s": 0.019151952117681503,
+    "residence_p95_s": 0.022693202272057532,
+    "encode_wall_sum_s": 0.03397884964942932,
+    "d2h_gpu_sum_s": 0.0005076160058379174,
+    "snapshot_gpu_peak_bytes": 1565000,
+    "pinned_peak_bytes": 47748,
+    "metrics": {
+      "policy": "background_encode_d2h_pageable",
+      "queue_capacity": 2,
+      "submitted": 2,
+      "completed": 2,
+      "snapshot_slots_peak": 1,
+      "transfer_slots_peak": 1,
+      "foreground_slot_wait_count": 0,
+      "foreground_slot_wait_s": 0.0,
+      "foreground_slot_wait_max_s": 0.0,
+      "foreground_submit_s": 0.00045390427112579346,
+      "transfer_slot_wait_count": 0,
+      "transfer_slot_wait_s": 0.0,
+      "encoded_gpu_peak_bytes": 47748,
+      "checkpoints": [
+        {
+          "step": 0,
+          "snapshot_bytes": 1565000,
+          "payload_bytes": 3140,
+          "accepted_s": 0.0013069361448287964,
+          "encode_queue_s": 9.63360071182251e-05,
+          "encode_s": 0.012311451137065887,
+          "transfer_slot_wait_s": 0.0,
+          "pinned_allocate_s": 0.00014224648475646973,
+          "d2h_submit_host_s": 0.0005683079361915588,
+          "completion_wait_s": 2.222508192062378e-05,
+          "d2h_gpu_s": 0.00043494400382041934,
+          "pageable_copy_s": 0.00038047879934310913,
+          "completed_s": 0.015192002058029175,
+          "residence_s": 0.013885065913200378
+        },
+        {
+          "step": 16,
+          "snapshot_bytes": 1565000,
+          "payload_bytes": 47748,
+          "accepted_s": 1.5979001820087433,
+          "encode_queue_s": 0.00010089576244354248,
+          "encode_s": 0.021667398512363434,
+          "transfer_slot_wait_s": 0.0,
+          "pinned_allocate_s": 6.251782178878784e-05,
+          "d2h_submit_host_s": 0.0002487450838088989,
+          "completion_wait_s": 5.9001147747039795e-05,
+          "d2h_gpu_s": 7.267200201749801e-05,
+          "pageable_copy_s": 0.00020166486501693726,
+          "completed_s": 1.6206412091851234,
+          "residence_s": 0.022741027176380157
+        }
+      ],
+      "snapshot_slots_in_use": 0,
+      "transfer_slots_in_use": 0,
+      "pageable_copy_s": 0.0005821436643600464
+    }
+  },
+  "peak_allocated_bytes": {
+    "0": 295889920,
+    "1": 271605760,
+    "2": 261292544,
+    "3": 273268736
+  }
+}

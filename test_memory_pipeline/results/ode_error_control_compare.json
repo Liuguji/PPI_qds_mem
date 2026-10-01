@@ -1,0 +1,78 @@
+{
+  "config": {
+    "n": 4,
+    "gpu_ids": [
+      0,
+      1
+    ],
+    "qmax": 5,
+    "lmax": 0.08,
+    "ckpt_step": 1,
+    "t_val": 0.0
+  },
+  "records": [
+    {
+      "mode": "hamiltonian",
+      "nfe": {
+        "forward_joint": 112,
+        "recompute_h": 96,
+        "backward_joint": 192
+      },
+      "ode_solves": {
+        "forward_joint": 8,
+        "recompute_h": 12,
+        "backward_joint": 24
+      },
+      "steps_evolved": 4,
+      "reverse_segment_count": 4,
+      "h2_offdiag_max": 0.8961849808692932,
+      "timing": {
+        "forward_joint_s": 0.6804576739668846,
+        "time_evo_s": 0.00021378695964813232,
+        "backward_pipeline_s": 0.570980116724968,
+        "backward_joint_s": 0.5256684720516205,
+        "segment_wait_s": 0.04286526143550873,
+        "h_recompute_gpu_s": 0.3687659492492676,
+        "h2d_copy_gpu_s": 0.001208320003002882,
+        "d2d_copy_gpu_s": 0.0010137600004673005,
+        "checkpoint_d2h_gpu_s": 0.00025529599934816363,
+        "checkpoint_encode_s": 0.0055827796459198,
+        "total_s": 1.3903596177697182
+      },
+      "backward2_norm": 2.000001907348633,
+      "backward4_norm": 1.5132252428884385e-07
+    },
+    {
+      "mode": "joint",
+      "nfe": {
+        "forward_joint": 112,
+        "recompute_h": 96,
+        "backward_joint": 192
+      },
+      "ode_solves": {
+        "forward_joint": 8,
+        "recompute_h": 12,
+        "backward_joint": 24
+      },
+      "steps_evolved": 4,
+      "reverse_segment_count": 4,
+      "h2_offdiag_max": 0.8961849808692932,
+      "timing": {
+        "forward_joint_s": 0.20564573258161545,
+        "time_evo_s": 0.0001666247844696045,
+        "backward_pipeline_s": 0.6075462698936462,
+        "backward_joint_s": 0.5522582903504372,
+        "segment_wait_s": 0.05317924916744232,
+        "h_recompute_gpu_s": 0.38686516189575193,
+        "h2d_copy_gpu_s": 0.0012226560041308403,
+        "d2d_copy_gpu_s": 0.0010188800096511842,
+        "checkpoint_d2h_gpu_s": 0.00020883199945092201,
+        "checkpoint_encode_s": 0.0013419687747955322,
+        "total_s": 0.8251130282878876
+      },
+      "backward2_norm": 2.000001907348633,
+      "backward4_norm": 1.5132252428884385e-07
+    }
+  ],
+  "interpretation": "Compare nfe and ode_solves only after confirming the same grid and tolerances. H-only control is expected to keep H-driven schedules stable as operator batch size changes; joint control may choose different steps."
+}

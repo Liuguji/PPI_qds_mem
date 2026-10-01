@@ -1,0 +1,50 @@
+[
+  {
+    "name": "01_storage_framework_zh",
+    "module": "01A",
+    "title": "两层存储优化",
+    "kind": "框架图 · 保存什么 / 如何恢复"
+  },
+  {
+    "name": "01_storage_flow_zh",
+    "module": "01B",
+    "title": "两层存储优化",
+    "kind": "流程图 · 取样 / 编码 / 恢复"
+  },
+  {
+    "name": "02_compute_framework_zh",
+    "module": "02A",
+    "title": "GPU 算符批量并行演化",
+    "kind": "框架图 · 共享计算 / 数据局部性"
+  },
+  {
+    "name": "02_compute_flow_zh",
+    "module": "02B",
+    "title": "GPU 算符批量并行演化",
+    "kind": "流程图 · 从初始化到局部归约"
+  },
+  {
+    "name": "03_pipeline_framework_zh",
+    "module": "03A",
+    "title": "CPU–多 GPU 异步流水线",
+    "kind": "框架图 · 分层缓冲 / 独立传输"
+  },
+  {
+    "name": "03_pipeline_flow_zh",
+    "module": "03B",
+    "title": "CPU–多 GPU 异步流水线",
+    "kind": "泳道流程图 · 可行稳态时序"
+  },
+  {
+    "name": "04_adaptive_framework_zh",
+    "module": "04A",
+    "title": "基于实测成本的自适应调度",
+    "kind": "框架图 · 观测 / 建模 / 分配"
+  },
+  {
+    "name": "04_adaptive_flow_zh",
+    "module": "04B",
+    "title": "基于实测成本的自适应调度",
+    "kind": "流程图 · 两段确认 / 迁移收益"
+  }
+]

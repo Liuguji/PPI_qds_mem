@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import threading
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 for key in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'NUMBA_NUM_THREADS'):
@@ -159,6 +160,77 @@ class CompressionTest(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), 'real CUDA is required for streams and DMA')
 class CudaCompressionTest(unittest.TestCase):
+    def test_auto_selects_smallest_on_owner_and_owns_snapshot(self):
+        source = torch.device('cuda:0')
+        other = torch.device(f'cuda:{min(1, torch.cuda.device_count() - 1)}')
+        n = 8
+        h2 = torch.eye(n, device=source)
+        # Both codecs are valid, but rank-8 factors are smaller than COO here.
+        h4 = torch.zeros((n,) * 4, device=source)
+        h4.reshape(n*n, n*n)[:32, :32] = 1
+        original = h4.clone()
+        options = CompressionOptions(mode='auto', atol=2e-5, rtol=1e-5)
+        observed = {}
+        forward_stream = torch.cuda.current_stream(source).cuda_stream
+        with CheckpointWriter(options, source, other, queue_size=1) as writer:
+            real_encode = writer._encode
+
+            def record(a, b, step, codec):
+                observed[codec.mode] = dict(
+                    device=str(b.device), stream=torch.cuda.current_stream(b.device).cuda_stream)
+                return real_encode(a, b, step, codec)
+
+            with patch.object(writer, '_encode', side_effect=record):
+                writer.add(0, h2, h4)
+                h4.zero_()  # subsequent forward work must not change this checkpoint
+                packet, = writer.finish()
+        self.assertEqual(set(observed), {'auto'})
+        self.assertNotEqual(observed['auto']['stream'], forward_stream)
+        self.assertTrue(all(row['device'] == str(source) for row in observed.values()))
+        sizes = {row['method']: row['bytes'] for row in packet.candidates if row['accepted']}
+        self.assertEqual(set(sizes), {'dense', 'coo', 'rsvd'})
+        self.assertEqual(packet.kind, 'rsvd')
+        self.assertEqual(packet.nbytes, min(sizes.values()))
+        self.assertEqual(writer.d2h_bytes, packet.nbytes)
+        self.assertFalse(writer.calibrations)
+        torch.testing.assert_close(decode_checkpoint(packet)[1], original.cpu(), atol=2e-5, rtol=1e-5)
+        self.assertFalse(any(t.name.startswith('checkpoint-codec') for t in threading.enumerate()))
+
+    def test_size_bound_skips_svd_without_changing_winner(self):
+        n, source = 8, torch.device('cuda:0')
+        h2 = torch.eye(n, device=source)
+        h4 = torch.zeros((n,) * 4, device=source)
+        h4[0, 0, 1, 1] = .1
+        options = CompressionOptions(atol=2e-5, rtol=1e-5)
+        with patch('core.checkpoint_compression._randomized_svd',
+                   side_effect=AssertionError('SVD should be eliminated by size bound')):
+            packet = encode_checkpoint(h2, h4, 0, options)
+        self.assertEqual(packet.kind, 'coo')
+        lowrank = next(row for row in packet.candidates if row['method'] == 'rsvd')
+        self.assertFalse(lowrank['evaluated'])
+        self.assertGreaterEqual(lowrank['lower_bound_bytes'], packet.nbytes)
+        # Exhaustive evaluation on several representations gives the same winner.
+        generator = torch.Generator(device=source).manual_seed(52)
+        block = torch.zeros_like(h4)
+        block.reshape(n*n, n*n)[:32, :32] = 1
+        for value in (h4, block, torch.randn(h4.shape, generator=generator, device=source)):
+            result = encode_checkpoint(h2, value, 0, options)
+            exhaustive = [encode_checkpoint(h2, value, 0,
+                replace(options, mode=mode, min_savings=0)) for mode in ('dense', 'coo', 'rsvd')]
+            winner = min(exhaustive, key=lambda candidate: candidate.nbytes)
+            self.assertEqual((result.kind, result.nbytes), (winner.kind, winner.nbytes))
+
+    def test_auto_candidate_failure_joins_workers(self):
+        source = torch.device('cuda:0')
+        with self.assertRaisesRegex(RuntimeError, 'candidate failure'):
+            with CheckpointWriter(CompressionOptions(), source, source) as writer:
+                with patch.object(writer, '_encode', side_effect=RuntimeError('candidate failure')):
+                    writer.add(0, torch.eye(4, device=source),
+                               torch.zeros((4,) * 4, device=source))
+                    writer.finish()
+        self.assertTrue(writer.closed)
+        self.assertFalse(any(t.name.startswith('checkpoint-codec') for t in threading.enumerate()))
+
     def test_encoded_gpu_roundtrip_and_async_writer(self):
         source = torch.device('cuda:0')
         recompute = torch.device(f'cuda:{min(1, torch.cuda.device_count() - 1)}')

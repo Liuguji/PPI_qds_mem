@@ -1,0 +1,7 @@
+{
+  "pid": 2225899,
+  "started_at": 1790653388.8356535,
+  "python": "/root/miniconda3/envs/qds_venv_torch/bin/python",
+  "output": "/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_memory_pipeline/results/checkpoint_background_ab_20260929_full",
+  "log": "/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_memory_pipeline/results/checkpoint_background_ab_20260929_full.supervisor.log"
+}

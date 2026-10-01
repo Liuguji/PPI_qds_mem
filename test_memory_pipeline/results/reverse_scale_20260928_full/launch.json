@@ -1,0 +1,30 @@
+{
+  "pid": 2138877,
+  "python": "/root/miniconda3/envs/qds_venv_torch/bin/python",
+  "command": [
+    "/root/miniconda3/envs/qds_venv_torch/bin/python",
+    "-u",
+    "/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_memory_pipeline/scripts/reverse_long_run.py",
+    "--sizes",
+    "49",
+    "--gpu-ids",
+    "0,1,2,3",
+    "--ckpt-step",
+    "80",
+    "--slots",
+    "2",
+    "--adaptive-window",
+    "4",
+    "--output",
+    "/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_memory_pipeline/results/reverse_scale_20260928_full"
+  ],
+  "launched_at": 1790609246.2557352,
+  "requested_sizes": [
+    49,
+    64
+  ],
+  "full_run_sizes": [
+    49
+  ],
+  "n64_capacity_failure": "/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_memory_pipeline/results/reverse_scale_20260928_capacity/n64_joint/status.json"
+}

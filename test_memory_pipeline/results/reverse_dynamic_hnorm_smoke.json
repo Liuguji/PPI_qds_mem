@@ -1,0 +1,148 @@
+{
+  "config": {
+    "n": "16",
+    "gpu_ids": "0,1",
+    "seed": 42,
+    "dis_type": "linear",
+    "dis": 1.0,
+    "J": 1.0,
+    "delta": 0.1,
+    "qmax": 3,
+    "lmax": 0.05,
+    "cutoff": 1e-06,
+    "ckpt_step": 1,
+    "t_val": 0.0,
+    "solver": "dopri5",
+    "substeps": 32,
+    "rtol": 1e-06,
+    "atol": 1e-06,
+    "adaptive_window": 2,
+    "checkpoint_compression": "dense",
+    "output": "test_memory_pipeline/results/reverse_dynamic_hnorm_smoke.json"
+  },
+  "records": [
+    {
+      "n": 16,
+      "gpu_ids": [
+        0,
+        1
+      ],
+      "wall_s": 4.296917177736759,
+      "elapsed_s": 3.7374494299292564,
+      "forward_batch_sizes": [
+        8,
+        8
+      ],
+      "reverse_batch_sizes": [
+        8,
+        8
+      ],
+      "reverse_h_recompute_gpu_id": 0,
+      "reverse_h_gpu_operator_count": 8,
+      "reverse_h_recompute_short_first_segment": true,
+      "reverse_h_recompute_short_latest": false,
+      "reverse_h_batch_migrated": false,
+      "reverse_operator_rebalance_history": [
+        {
+          "segment": 1,
+          "producer_s": 0.7609957754611969,
+          "h_recompute_short": true,
+          "counts_before": [
+            8,
+            8
+          ],
+          "target_counts": [
+            8,
+            8
+          ],
+          "operator_rate_s": [
+            0.22794364672154188,
+            0.22634124290198088
+          ],
+          "predicted_old_s": 1.823549173772335,
+          "predicted_new_s": 1.823549173772335,
+          "moved": false
+        },
+        {
+          "segment": 2,
+          "producer_s": 0.265997014939785,
+          "h_recompute_short": false,
+          "counts_before": [
+            8,
+            8
+          ],
+          "target_counts": [
+            8,
+            8
+          ],
+          "operator_rate_s": [
+            0.12881227163597941,
+            0.12799403630197048
+          ],
+          "predicted_old_s": 1.0304981730878353,
+          "predicted_new_s": 1.0304981730878353,
+          "moved": false
+        }
+      ],
+      "segments": [
+        {
+          "segment": 0,
+          "start_step": 1,
+          "end_step": 2,
+          "producer_wall_s": 0.7609957754611969,
+          "consumer_wall_s": 1.8243310898542404,
+          "consumer_gpu_wall_s": [
+            1.823549173772335,
+            1.810729943215847
+          ],
+          "operator_batch_sizes": [
+            8,
+            8
+          ],
+          "operator_batch_sizes_after": [
+            8,
+            8
+          ]
+        },
+        {
+          "segment": 1,
+          "start_step": 0,
+          "end_step": 1,
+          "producer_wall_s": 0.265997014939785,
+          "consumer_wall_s": 0.2376721128821373,
+          "consumer_gpu_wall_s": [
+            0.23744717240333557,
+            0.2371746376156807
+          ],
+          "operator_batch_sizes": [
+            8,
+            8
+          ],
+          "operator_batch_sizes_after": [
+            8,
+            8
+          ]
+        }
+      ],
+      "timing": {
+        "forward_joint_s": 0.7248923033475876,
+        "time_evo_s": 0.00014038383960723877,
+        "backward_pipeline_s": 2.826649531722069,
+        "backward_joint_s": 2.0620032027363777,
+        "segment_wait_s": 0.7616274505853653,
+        "h_recompute_gpu_s": 0.9775318908691406,
+        "h2d_copy_gpu_s": 0.0008396480046212674,
+        "d2d_copy_gpu_s": 0.0014479359984397888,
+        "checkpoint_d2h_gpu_s": 0.00020761600881814957,
+        "checkpoint_encode_s": 0.02029798924922943,
+        "total_s": 3.7374494299292564
+      },
+      "transfers": {
+        "h2d_bytes": 526336,
+        "d2d_bytes": 15526912,
+        "d2h_bytes": 526336,
+        "operator_redistribution_bytes": 0
+      }
+    }
+  ]
+}

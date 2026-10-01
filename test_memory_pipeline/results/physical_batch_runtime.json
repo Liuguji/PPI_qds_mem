@@ -1,0 +1,180 @@
+{
+  "passed": true,
+  "builder_cases": [
+    "gpu_builder_linear_dim1",
+    "gpu_builder_curved_dim1",
+    "gpu_builder_linear_dim2",
+    "gpu_builder_curved_dim2",
+    "gpu_builder_linear_dim3",
+    "gpu_builder_curved_dim3",
+    "cuda_random_replicas"
+  ],
+  "pipeline_cases": [
+    {
+      "n": 4,
+      "gpu_ids": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "elapsed_s": 4.912287712097168,
+      "default_operator_scans": 0,
+      "imbalance": 1.000016450881958,
+      "checkpoint_slots": 4,
+      "segment_count": 6,
+      "h_step_max_scaled": null,
+      "h2d_bytes": 6528,
+      "d2d_bytes": 58752
+    },
+    {
+      "n": 5,
+      "gpu_ids": [
+        0,
+        1
+      ],
+      "elapsed_s": 1.4866530075669289,
+      "default_operator_scans": 0,
+      "imbalance": 1.1999982595443726,
+      "checkpoint_slots": 4,
+      "segment_count": 6,
+      "h_step_max_scaled": null,
+      "h2d_bytes": 15600,
+      "d2d_bytes": 46800
+    },
+    {
+      "n": 4,
+      "gpu_ids": [
+        3
+      ],
+      "elapsed_s": 1.2723346203565598,
+      "default_operator_scans": 0,
+      "imbalance": 1.000016450881958,
+      "checkpoint_slots": 4,
+      "segment_count": 6,
+      "h_step_max_scaled": null,
+      "h2d_bytes": 6528,
+      "d2d_bytes": 0
+    }
+  ],
+  "topology": {
+    "selected_gpu_ids": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "pairs": [
+      {
+        "source": 0,
+        "destination": 1,
+        "peer_access": true,
+        "topology_link": "NV4",
+        "transfer_capability": "nvlink_peer_capable"
+      },
+      {
+        "source": 0,
+        "destination": 2,
+        "peer_access": true,
+        "topology_link": "NV4",
+        "transfer_capability": "nvlink_peer_capable"
+      },
+      {
+        "source": 0,
+        "destination": 3,
+        "peer_access": true,
+        "topology_link": "NV4",
+        "transfer_capability": "nvlink_peer_capable"
+      },
+      {
+        "source": 1,
+        "destination": 0,
+        "peer_access": true,
+        "topology_link": "NV4",
+        "transfer_capability": "nvlink_peer_capable"
+      },
+      {
+        "source": 1,
+        "destination": 2,
+        "peer_access": true,
+        "topology_link": "NV4",
+        "transfer_capability": "nvlink_peer_capable"
+      },
+      {
+        "source": 1,
+        "destination": 3,
+        "peer_access": true,
+        "topology_link": "NV4",
+        "transfer_capability": "nvlink_peer_capable"
+      },
+      {
+        "source": 2,
+        "destination": 0,
+        "peer_access": true,
+        "topology_link": "NV4",
+        "transfer_capability": "nvlink_peer_capable"
+      },
+      {
+        "source": 2,
+        "destination": 1,
+        "peer_access": true,
+        "topology_link": "NV4",
+        "transfer_capability": "nvlink_peer_capable"
+      },
+      {
+        "source": 2,
+        "destination": 3,
+        "peer_access": true,
+        "topology_link": "NV4",
+        "transfer_capability": "nvlink_peer_capable"
+      },
+      {
+        "source": 3,
+        "destination": 0,
+        "peer_access": true,
+        "topology_link": "NV4",
+        "transfer_capability": "nvlink_peer_capable"
+      },
+      {
+        "source": 3,
+        "destination": 1,
+        "peer_access": true,
+        "topology_link": "NV4",
+        "transfer_capability": "nvlink_peer_capable"
+      },
+      {
+        "source": 3,
+        "destination": 2,
+        "peer_access": true,
+        "topology_link": "NV4",
+        "transfer_capability": "nvlink_peer_capable"
+      }
+    ],
+    "logical_to_physical": {
+      "0": 0,
+      "1": 1,
+      "2": 2,
+      "3": 3
+    },
+    "topology_available": true,
+    "copy_backend": "torch_cuda_device_copy",
+    "physical_link_traffic_measured": false
+  },
+  "transfer": {
+    "source": 0,
+    "destination": 1,
+    "size_bytes": 67108864,
+    "repetitions": 32,
+    "seconds": 0.023467775344848632,
+    "effective_GB_s": 91.50776400590482,
+    "nvlink_counters_before": "GPU 0: NVIDIA A100-SXM4-40GB (UUID: GPU-14d9f7f4-d7ab-9a38-d0bd-da7deb256c3d)\n\t Link 0: Data Tx: 1263665846 KiB\n\t Link 0: Data Rx: 872039624 KiB\n\t Link 1: Data Tx: 1263506858 KiB\n\t Link 1: Data Rx: 871981460 KiB\n\t Link 2: Data Tx: 3424196285 KiB\n\t Link 2: Data Rx: 880210865 KiB\n\t Link 3: Data Tx: 3424298704 KiB\n\t Link 3: Data Rx: 880124347 KiB\n\t Link 4: Data Tx: 2515833567 KiB\n\t Link 4: Data Rx: 868351632 KiB\n\t Link 5: Data Tx: 2515721287 KiB\n\t Link 5: Data Rx: 868462859 KiB\n\t Link 6: Data Tx: 2515796619 KiB\n\t Link 6: Data Rx: 868190533 KiB\n\t Link 7: Data Tx: 2515711565 KiB\n\t Link 7: Data Rx: 868241993 KiB\n\t Link 8: Data Tx: 1263381768 KiB\n\t Link 8: Data Rx: 872276380 KiB\n\t Link 9: Data Tx: 1263438932 KiB\n\t Link 9: Data Rx: 872109461 KiB\n\t Link 10: Data Tx: 3424047636 KiB\n\t Link 10: Data Rx: 880245536 KiB\n\t Link 11: Data Tx: 3424099986 KiB\n\t Link 11: Data Rx: 880131203 KiB",
+    "nvlink_counters_after": "GPU 0: NVIDIA A100-SXM4-40GB (UUID: GPU-14d9f7f4-d7ab-9a38-d0bd-da7deb256c3d)\n\t Link 0: Data Tx: 1263665846 KiB\n\t Link 0: Data Rx: 872039624 KiB\n\t Link 1: Data Tx: 1263506858 KiB\n\t Link 1: Data Rx: 871981460 KiB\n\t Link 2: Data Tx: 3424196285 KiB\n\t Link 2: Data Rx: 880210865 KiB\n\t Link 3: Data Tx: 3424298704 KiB\n\t Link 3: Data Rx: 880124347 KiB\n\t Link 4: Data Tx: 2516374239 KiB\n\t Link 4: Data Rx: 868351632 KiB\n\t Link 5: Data Tx: 2516261959 KiB\n\t Link 5: Data Rx: 868462859 KiB\n\t Link 6: Data Tx: 2516337291 KiB\n\t Link 6: Data Rx: 868190533 KiB\n\t Link 7: Data Tx: 2516252237 KiB\n\t Link 7: Data Rx: 868241993 KiB\n\t Link 8: Data Tx: 1263381768 KiB\n\t Link 8: Data Rx: 872276380 KiB\n\t Link 9: Data Tx: 1263438932 KiB\n\t Link 9: Data Rx: 872109461 KiB\n\t Link 10: Data Tx: 3424047636 KiB\n\t Link 10: Data Rx: 880245536 KiB\n\t Link 11: Data Tx: 3424099986 KiB\n\t Link 11: Data Rx: 880131203 KiB",
+    "nvlink_tx_delta_KiB": {
+      "4": 540672,
+      "5": 540672,
+      "6": 540672,
+      "7": 540672
+    },
+    "nvlink_traffic_observed": true
+  }
+}

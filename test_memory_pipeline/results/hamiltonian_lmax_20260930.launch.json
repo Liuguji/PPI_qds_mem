@@ -1,0 +1,15 @@
+{
+  "pid": 2468859,
+  "command": [
+    "/root/miniconda3/envs/qds_venv_torch/bin/python",
+    "-u",
+    "/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_memory_pipeline/scripts/hamiltonian_lmax_benchmark.py",
+    "--output",
+    "/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_memory_pipeline/results/hamiltonian_lmax_20260930",
+    "--after-suite",
+    "/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_memory_pipeline/results/checkpoint_background_ab_20260929_full"
+  ],
+  "started_at": 1790736883.4847696,
+  "environment": "/root/miniconda3/envs/qds_venv_torch",
+  "log": "/data/liubo/workspace-volume/PPI_qds/PPI-Quantum_Dynamics/test_memory_pipeline/results/hamiltonian_lmax_20260930.supervisor.log"
+}

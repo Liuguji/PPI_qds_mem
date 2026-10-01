@@ -1,0 +1,255 @@
+{
+  "passed": true,
+  "partition": {
+    "partitions": [
+      [
+        4,
+        1
+      ],
+      [],
+      [
+        3,
+        0,
+        2
+      ]
+    ],
+    "max_density_error": 3.427267074584961e-07,
+    "imbalance_error": 2.1308660508312371e-07
+  },
+  "cases": [
+    {
+      "n": 5,
+      "gpu_ids": [
+        3,
+        1,
+        0,
+        2
+      ],
+      "forward_sampling_owner": 0,
+      "h_recompute_gpu": 3,
+      "reverse_batch_site_ids": [
+        [
+          0,
+          1
+        ],
+        [
+          2
+        ],
+        [
+          3
+        ],
+        [
+          4
+        ]
+      ],
+      "h_cpu_sources": [
+        0,
+        0,
+        0
+      ],
+      "scalar_transfers": [
+        {
+          "shape": [],
+          "source": 1,
+          "target": 3
+        },
+        {
+          "shape": [],
+          "source": 0,
+          "target": 3
+        },
+        {
+          "shape": [],
+          "source": 2,
+          "target": 3
+        }
+      ],
+      "density_vector_transfers": [
+        {
+          "shape": [
+            1
+          ],
+          "source": 1,
+          "target": 3
+        },
+        {
+          "shape": [
+            1
+          ],
+          "source": 1,
+          "target": 3
+        },
+        {
+          "shape": [
+            1
+          ],
+          "source": 0,
+          "target": 3
+        },
+        {
+          "shape": [
+            1
+          ],
+          "source": 0,
+          "target": 3
+        },
+        {
+          "shape": [
+            1
+          ],
+          "source": 2,
+          "target": 3
+        },
+        {
+          "shape": [
+            1
+          ],
+          "source": 2,
+          "target": 3
+        }
+      ],
+      "density_cpu_sources": [
+        3
+      ],
+      "imbalance_d2d_bytes": 12,
+      "imbalance": 1.1999976634979248,
+      "density_reference_error": 3.134410486715922e-08
+    },
+    {
+      "n": 5,
+      "gpu_ids": [
+        3,
+        1
+      ],
+      "forward_sampling_owner": 1,
+      "h_recompute_gpu": 3,
+      "reverse_batch_site_ids": [
+        [
+          0,
+          1,
+          2
+        ],
+        [
+          3,
+          4
+        ]
+      ],
+      "h_cpu_sources": [
+        1,
+        1,
+        1
+      ],
+      "scalar_transfers": [
+        {
+          "shape": [],
+          "source": 1,
+          "target": 3
+        }
+      ],
+      "density_vector_transfers": [
+        {
+          "shape": [
+            2
+          ],
+          "source": 1,
+          "target": 3
+        },
+        {
+          "shape": [
+            2
+          ],
+          "source": 1,
+          "target": 3
+        }
+      ],
+      "density_cpu_sources": [
+        3
+      ],
+      "imbalance_d2d_bytes": 4,
+      "imbalance": 1.1999977827072144,
+      "density_reference_error": 3.134477988275819e-08
+    },
+    {
+      "n": 2,
+      "gpu_ids": [
+        3,
+        1,
+        0,
+        2
+      ],
+      "forward_sampling_owner": 1,
+      "h_recompute_gpu": 3,
+      "reverse_batch_site_ids": [
+        [
+          0
+        ],
+        [
+          1
+        ]
+      ],
+      "h_cpu_sources": [
+        1,
+        1,
+        1
+      ],
+      "scalar_transfers": [
+        {
+          "shape": [],
+          "source": 1,
+          "target": 3
+        }
+      ],
+      "density_vector_transfers": [
+        {
+          "shape": [
+            1
+          ],
+          "source": 1,
+          "target": 3
+        },
+        {
+          "shape": [
+            1
+          ],
+          "source": 1,
+          "target": 3
+        }
+      ],
+      "density_cpu_sources": [
+        3
+      ],
+      "imbalance_d2d_bytes": 4,
+      "imbalance": 1.000002384185791,
+      "density_reference_error": 0.0
+    },
+    {
+      "n": 4,
+      "gpu_ids": [
+        3
+      ],
+      "forward_sampling_owner": 3,
+      "h_recompute_gpu": 3,
+      "reverse_batch_site_ids": [
+        [
+          0,
+          1,
+          2,
+          3
+        ]
+      ],
+      "h_cpu_sources": [
+        3,
+        3,
+        3
+      ],
+      "scalar_transfers": [],
+      "density_vector_transfers": [],
+      "density_cpu_sources": [
+        3
+      ],
+      "imbalance_d2d_bytes": 0,
+      "imbalance": 0.9999969005584717,
+      "density_reference_error": 3.135010140375982e-08
+    }
+  ]
+}

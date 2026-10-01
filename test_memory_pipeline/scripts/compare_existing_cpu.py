@@ -49,7 +49,6 @@ def main():
     ap.add_argument('--select', help='substring filter, e.g. L_2/dis_type_linear')
     ap.add_argument('--gpu-ids', default='0,1')
     ap.add_argument('--ckpt-step', type=int, default=80)
-    ap.add_argument('--batch-size', type=int)
     ap.add_argument('--solver', choices=('dopri5', 'rk4'), default='dopri5')
     ap.add_argument('--reverse-max-step', type=float)
     ap.add_argument('--replay-max-points', type=int, default=1024)
@@ -79,7 +78,7 @@ def main():
     rows = []
     for i, case in enumerate(cases):
         c = case['config']; n, ham, dl = build_case(c)
-        kwargs = dict(t_val=c['t_val'], ckpt_step=a.ckpt_step, batch_size=a.batch_size or n,
+        kwargs = dict(t_val=c['t_val'], ckpt_step=a.ckpt_step,
                       gpu_ids=ids, solver=a.solver, reverse_max_step=a.reverse_max_step,
                       replay_max_points=a.replay_max_points, diagnostics=a.diagnostics)
         print(f'[{i + 1}/{len(cases)}] GPU start: {case["source"]}', flush=True)

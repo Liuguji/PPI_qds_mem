@@ -1,0 +1,212 @@
+{
+  "passed": true,
+  "gpu_id": 0,
+  "cases": [
+    {
+      "n": 1,
+      "batch": 1,
+      "t": 0.0,
+      "degenerate": false,
+      "max_abs_error": 0.0
+    },
+    {
+      "n": 1,
+      "batch": 1,
+      "t": 0.0,
+      "degenerate": true,
+      "max_abs_error": 0.0
+    },
+    {
+      "n": 1,
+      "batch": 1,
+      "t": 0.3,
+      "degenerate": false,
+      "max_abs_error": 0.0
+    },
+    {
+      "n": 1,
+      "batch": 1,
+      "t": 0.3,
+      "degenerate": true,
+      "max_abs_error": 0.0
+    },
+    {
+      "n": 1,
+      "batch": 1,
+      "t": -0.4,
+      "degenerate": false,
+      "max_abs_error": 0.0
+    },
+    {
+      "n": 1,
+      "batch": 1,
+      "t": -0.4,
+      "degenerate": true,
+      "max_abs_error": 0.0
+    },
+    {
+      "n": 4,
+      "batch": 1,
+      "t": 0.0,
+      "degenerate": false,
+      "max_abs_error": 0.0
+    },
+    {
+      "n": 4,
+      "batch": 1,
+      "t": 0.0,
+      "degenerate": true,
+      "max_abs_error": 0.0
+    },
+    {
+      "n": 4,
+      "batch": 1,
+      "t": 0.3,
+      "degenerate": false,
+      "max_abs_error": 2.9802322387695312e-08
+    },
+    {
+      "n": 4,
+      "batch": 1,
+      "t": 0.3,
+      "degenerate": true,
+      "max_abs_error": 2.9802322387695312e-08
+    },
+    {
+      "n": 4,
+      "batch": 1,
+      "t": -0.4,
+      "degenerate": false,
+      "max_abs_error": 2.9802322387695312e-08
+    },
+    {
+      "n": 4,
+      "batch": 1,
+      "t": -0.4,
+      "degenerate": true,
+      "max_abs_error": 2.9802322387695312e-08
+    },
+    {
+      "n": 4,
+      "batch": 3,
+      "t": 0.0,
+      "degenerate": false,
+      "max_abs_error": 0.0
+    },
+    {
+      "n": 4,
+      "batch": 3,
+      "t": 0.0,
+      "degenerate": true,
+      "max_abs_error": 0.0
+    },
+    {
+      "n": 4,
+      "batch": 3,
+      "t": 0.3,
+      "degenerate": false,
+      "max_abs_error": 2.9802322387695312e-08
+    },
+    {
+      "n": 4,
+      "batch": 3,
+      "t": 0.3,
+      "degenerate": true,
+      "max_abs_error": 2.9802322387695312e-08
+    },
+    {
+      "n": 4,
+      "batch": 3,
+      "t": -0.4,
+      "degenerate": false,
+      "max_abs_error": 1.1920928955078125e-07
+    },
+    {
+      "n": 4,
+      "batch": 3,
+      "t": -0.4,
+      "degenerate": true,
+      "max_abs_error": 5.960464477539063e-08
+    },
+    {
+      "n": 9,
+      "batch": 2,
+      "t": 0.0,
+      "degenerate": false,
+      "max_abs_error": 0.0
+    },
+    {
+      "n": 9,
+      "batch": 2,
+      "t": 0.0,
+      "degenerate": true,
+      "max_abs_error": 0.0
+    },
+    {
+      "n": 9,
+      "batch": 2,
+      "t": 0.3,
+      "degenerate": false,
+      "max_abs_error": 1.1920928955078125e-07
+    },
+    {
+      "n": 9,
+      "batch": 2,
+      "t": 0.3,
+      "degenerate": true,
+      "max_abs_error": 1.1920928955078125e-07
+    },
+    {
+      "n": 9,
+      "batch": 2,
+      "t": -0.4,
+      "degenerate": false,
+      "max_abs_error": 1.1920928955078125e-07
+    },
+    {
+      "n": 9,
+      "batch": 2,
+      "t": -0.4,
+      "degenerate": true,
+      "max_abs_error": 1.1920928955078125e-07
+    }
+  ],
+  "timings": [
+    {
+      "n": 4,
+      "batch": 4,
+      "legacy_median_s": 0.03183360397815704,
+      "batched_median_s": 0.00048284977674484253,
+      "legacy_repeats": 3,
+      "batched_repeats": 5,
+      "helper_speedup": 65.92858796117703,
+      "legacy_peak_extra_bytes": 17920,
+      "batched_peak_extra_bytes": 10240,
+      "scope": "physical helper only; not full simulation speedup"
+    },
+    {
+      "n": 9,
+      "batch": 3,
+      "legacy_median_s": 0.3077438250184059,
+      "batched_median_s": 0.0004873797297477722,
+      "legacy_repeats": 3,
+      "batched_repeats": 5,
+      "helper_speedup": 631.4251624245204,
+      "legacy_peak_extra_bytes": 273408,
+      "batched_peak_extra_bytes": 134656,
+      "scope": "physical helper only; not full simulation speedup"
+    },
+    {
+      "n": 16,
+      "batch": 4,
+      "legacy_median_s": 2.4362283125519753,
+      "batched_median_s": 0.0004946738481521606,
+      "legacy_repeats": 3,
+      "batched_repeats": 5,
+      "helper_speedup": 4924.918351055819,
+      "legacy_peak_extra_bytes": 2903552,
+      "batched_peak_extra_bytes": 1580032,
+      "scope": "physical helper only; not full simulation speedup"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "passed": true,
+  "r_independent_of_d2d": true,
+  "r_independent_of_completion_reporting": true,
+  "d2d_destinations": [
+    1,
+    2,
+    1,
+    2,
+    1,
+    2,
+    1,
+    2
+  ],
+  "failure_cleanup": true,
+  "segments": 4
+}
