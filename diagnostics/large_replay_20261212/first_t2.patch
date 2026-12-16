@@ -1,0 +1,45 @@
+--- a/flow_imb_optimized/kernels/triton_fused4.py
++++ b/flow_imb_optimized/kernels/triton_fused4.py
+@@ -36,6 +36,22 @@
+         acc += tl.dot(e2, m4, input_precision='ieee')
+         base = OUT + (s * N * N + a * N + b) * N * N
+         tl.store(base + r[:, None] * N + c[None, :], acc, mask=ok)
++
++    @triton.jit
++    def _add_t2_kernel(E4, O2, OUT, N: tl.constexpr, BLOCK_CD: tl.constexpr):
++        # For each s and a, multiply O2[s].T by eta4[a].flatten(1), then
++        # update the output in its native (s, a, f, c, d) order.
++        tile = tl.program_id(0)
++        a = tl.program_id(1)
++        s = tl.program_id(2)
++        f = tl.arange(0, N)
++        b = tl.arange(0, N)
++        cd = tile * BLOCK_CD + tl.arange(0, BLOCK_CD)
++        left = tl.load(O2 + s*N*N + b[:, None]*N + f[None, :])
++        right = tl.load(E4 + a*N**3 + b[:, None]*N*N + cd[None, :])
++        product = tl.dot(tl.trans(left), right, input_precision='ieee')
++        dest = OUT + (s*N + a)*N**3 + f[:, None]*N*N + cd[None, :]
++        tl.store(dest, tl.load(dest) + product)
+ else:  # pragma: no cover
+     _fused4_kernel = None
+ 
+@@ -73,9 +89,16 @@
+         out = torch.empty_like(o4)
+     _fused4_kernel[(n, n, batch)](eta4, o2, o4, eta2, out, n, n,
+                                   num_warps=_warps())
+-    tmp = torch.einsum('abcd,sbf->safcd', eta4, o2)
+-    if not perm_add(out, tmp):
+-        out.add_(tmp)
++    # n=64 is already required by available_for. The 64x64 tile is exact.
++    block_cd = 64
++    if (n == 64 and not torch.backends.cuda.matmul.allow_tf32
++            and not torch.is_autocast_enabled() and not torch.is_grad_enabled()):
++        _add_t2_kernel[(n*n // block_cd, n, batch)](
++            eta4, o2, out, n, block_cd, num_warps=4)
++    else:
++        tmp = torch.einsum('abcd,sbf->safcd', eta4, o2)
++        if not perm_add(out, tmp):
++            out.add_(tmp)
+     dest = out.view(batch * n, n**3)
+     torch.addmm(dest, o2.reshape(batch * n, n), eta4.reshape(n, n**3),
+                 beta=1, alpha=-1, out=dest)

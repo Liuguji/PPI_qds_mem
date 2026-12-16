@@ -1,0 +1,129 @@
+commit 0b8ac22adbd3c63b87b355a618a77009826cda97
+Author: Chenxi <2305125865@qq.com>
+Date:   Sun Nov 15 12:50:51 2026 +0800
+
+    perf: tile the t7 contraction on SM 12.0
+    
+    The old t7 launch spills 1394 registers on SM 12.0: 40 regs, 32 KiB shared,
+    145.37 ms at n=49/b=49, against 6.17 ms for the same shape on A100. Tile the
+    one n x n times n x n**3 GEMM instead: 32x128 output blocks, K streamed in 16s,
+    still input_precision='ieee' with the mask folded into the epilogue. 168 regs,
+    0 spills, 6.48 ms (22.4x).
+    
+    The gain survives the whole chain on the 5070 Ti: operator 192.77 -> 48.23 ms
+    (4.00x), six-component RHS 388.26 -> 98.96 ms (3.92x), one 13-NFE interval
+    1177.3 -> 295.8 ms (3.98x) at n=36, and the real 9-point short pipeline
+    17.59 -> 4.91 s (3.585x) with identical NFE, solves and peak memory.
+    
+    Gate it to SM 12.0 and n>32; t6 and every other device keep the old kernel
+    bit for bit, and QDS_T7_LEGACY=1 restores the old t7. The new kernel matches
+    an independent FP32 einsum bitwise on all 20 cross-scale checks, while the old
+    one was off by about 1e-9.
+    
+    Evidence in validation/t7_tiled_20261115/ and docs/KERNEL_T7_TILED_20261115.md.
+    n=49 cannot run end to end on 16 GiB, so the pipeline A/B uses n=36.
+
+diff --git a/flow_imb_optimized/kernels/triton_tail.py b/flow_imb_optimized/kernels/triton_tail.py
+index 774a67a4..ee2b4784 100644
+--- a/flow_imb_optimized/kernels/triton_tail.py
++++ b/flow_imb_optimized/kernels/triton_tail.py
+@@ -19,6 +19,11 @@ it splits ``(c, d)`` into batches of tiny ``n x n`` products, while the kernel
+ keeps ``(c, d)`` as one long N axis and uses ``tl.dot`` over the shared
+ ``p`` contraction.  The antisymmetry mask is applied in the t7 epilogue so the
+ separate ``d4 * no`` pass disappears.
++
++On SM 12.0, the large IEEE dot in t7 can produce thread-local arrays. For
++n > 32, t7 instead tiles the full (b,c,d) plane and streams the contraction
++in blocks of 16, keeping its accumulator in registers. t6 and other devices
++retain the original implementation. QDS_T7_LEGACY=1 restores the old t7.
+ """
+ import os
+ 
+@@ -36,6 +41,7 @@ DEFAULT_BLOCK_CD = 64
+ _CD_ENV = 'QDS_TAIL_BLOCK_CD'
+ _WARPS_ENV = 'QDS_TAIL_WARPS'
+ _DISABLE_ENV = 'QDS_DISABLE_TRITON'
++_T7_LEGACY_ENV = 'QDS_T7_LEGACY'
+ 
+ 
+ if triton is not None:
+@@ -77,8 +83,37 @@ if triton is not None:
+                            mask=tile_mask, other=0.0)
+             value = value * mask
+         tl.store(out_ptr, value, mask=tile_mask)
++
++
++    @triton.jit
++    def _t7_tiled_kernel(O4, W, OUT, NO, N: tl.constexpr,
++                         WIDTH: tl.constexpr, APPLY_MASK: tl.constexpr,
++                         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
++                         BLOCK_K: tl.constexpr):
++        # t7 is one n x n times n x n**3 GEMM per operator. Unlike t6,
++        # its three trailing indices can be flattened without a permutation.
++        cols = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
++        rows = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
++        batch = tl.program_id(2).to(tl.int64)
++        acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
++        for start in range(tl.cdiv(N, BLOCK_K)):
++            k = start * BLOCK_K + tl.arange(0, BLOCK_K)
++            weight = tl.load(W + rows[:, None] * N + k[None, :],
++                             (rows[:, None] < N) & (k[None, :] < N), 0.)
++            value = tl.load(O4 + batch * N * WIDTH
++                            + k[:, None] * WIDTH + cols[None, :],
++                            (k[:, None] < N) & (cols[None, :] < WIDTH), 0.)
++            acc = tl.dot(weight, value, acc, input_precision='ieee')
++        offsets = rows[:, None] * WIDTH + cols[None, :]
++        valid = (rows[:, None] < N) & (cols[None, :] < WIDTH)
++        ptr = OUT + batch * N * WIDTH + offsets
++        result = tl.load(ptr, valid, 0.) + acc
++        if APPLY_MASK:
++            result *= tl.load(NO + offsets, valid, 0.)
++        tl.store(ptr, result, valid)
+ else:  # pragma: no cover - exercised on CPU-only hosts
+     _mode_contract_kernel = None
++    _t7_tiled_kernel = None
+ 
+ 
+ def _env_int(name, default):
+@@ -186,6 +221,27 @@ def _reference(o4, eta2, out, no, apply_mask):
+     return out
+ 
+ 
++def _use_tiled_t7(o4):
++    """Select the measured SM 12.0 path above the legacy PAD=32 boundary."""
++    return (os.environ.get(_T7_LEGACY_ENV) != '1'
++            and o4.shape[1] > 32
++            and torch.cuda.get_device_capability(o4.device) == (12, 0))
++
++
++def _launch_t7_tiled(o4, eta2, out, no, apply_mask):
++    n, batch = eta2.shape[0], o4.shape[0]
++    grid = (triton.cdiv(n**3, 128), triton.cdiv(n, 32), batch)
++    try:
++        return _t7_tiled_kernel[grid](
++            o4, eta2, out, no, n, n**3, apply_mask, 32, 128, 16,
++            num_warps=4, num_stages=1)
++    except Exception as exc:
++        # As with the legacy launch, the caller must rebuild a possibly
++        # partially modified accumulator and avoid retrying a broken backend.
++        disable(f'{type(exc).__name__}: {exc}')
++        raise
++
++
+ def mode_contracts(o4, eta2, out, no, apply_mask=True):
+     """Apply t6 and t7 to ``out`` (= d4) in place, optionally masking at the end.
+ 
+@@ -211,7 +267,10 @@ def _mode_contracts_launch(o4, eta2, out, no, apply_mask):
+             apply_mask=False, block_cd=block_cd, num_warps=num_warps)
+     # t7: fixed b (n**2), rows are a of out[s,a,b,c,d] (n**3); the contracted
+     # p is the second o4 axis of o4[s,p,b,c,d], stepping by n**3.
+-    _launch(o4, eta2, out, no, fix_o=n * n, fix_out=n * n,
+-            o_p_stride=n ** 3, out_row_stride=n ** 3, alpha=1.0,
+-            apply_mask=apply_mask, block_cd=block_cd, num_warps=num_warps)
++    if _use_tiled_t7(o4):
++        _launch_t7_tiled(o4, eta2, out, no, apply_mask)
++    else:
++        _launch(o4, eta2, out, no, fix_o=n * n, fix_out=n * n,
++                o_p_stride=n ** 3, out_row_stride=n ** 3, alpha=1.0,
++                apply_mask=apply_mask, block_cd=block_cd, num_warps=num_warps)
+     return out

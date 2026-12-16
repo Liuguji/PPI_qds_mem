@@ -1,0 +1,104 @@
+--- a/flow_imb_optimized/stage_eta.py
++++ b/flow_imb_optimized/stage_eta.py
+@@ -250,9 +250,52 @@
+     return endpoint, metadata
+ 
+ 
+-def _operator_rhs(eta2, eta4, flat_state, no, destination, shapes, direct_out):
+-    state = ode._TupleRHSOut._flat_views(flat_state, shapes)
+-    out = ode._TupleRHSOut._flat_views(destination, shapes)
++def _align_reverse_rows(operators, config):
++    # Only the private reverse workspace has no external FSAL row. Arrange
++    # each component and RK row on its own 128-byte boundary so both the
++    # GEMM destination and the next stage's inputs start aligned.
++    return (len(operators) == 4 and operators[0].is_cuda
++            and operators[0].dtype == torch.float32
++            and config.stage_sum_fused and config.operator_out
++            and operators[1].numel() >= 1 << 20
++            and any(x.numel() % 32 for x in operators))
++
++
++def _init_replay_workspace(workspace, operators, config):
++    parts = []
++    if _align_reverse_rows(operators, config):
++        chunks, gaps = [], []
++        pos = 0
++        for x in operators:
++            padding = -x.numel() % 32
++            parts.append((slice(pos, pos + x.numel()), x.shape))
++            chunks.append(x.reshape(-1))
++            pos += x.numel()
++            if padding:
++                chunks.append(x.new_zeros(padding))
++                gaps.append(slice(pos, pos + padding))
++                pos += padding
++        workspace.endpoint = torch.cat(chunks)
++        workspace.stages = workspace.endpoint.new_empty((6, pos))
++        # The finite check inspects the entire endpoint. Keep padding clean
++        # without zero-filling a full multi-GiB derivative workspace.
++        for gap in gaps:
++            workspace.stages[:, gap].zero_()
++    else:
++        workspace.endpoint = torch.cat([x.reshape(-1) for x in operators])
++        workspace.stages = workspace.endpoint.new_empty((6, workspace.endpoint.numel()))
++    workspace.parts = parts
++
++
++def _replay_views(flat, shapes, parts):
++    if parts:
++        return tuple(flat[region].view(shape) for region, shape in parts)
++    return ode._TupleRHSOut._flat_views(flat, shapes)
++
++
++def _operator_rhs(eta2, eta4, flat_state, no, destination, shapes, direct_out, parts=None):
++    state = _replay_views(flat_state, shapes, parts)
++    out = _replay_views(destination, shapes, parts)
+     for i in range(0, len(shapes), 2):
+         d2, d4 = kernels.operator_axis_tail_k(eta2, eta4, state[i], state[i+1], no,
+                                                out=out[i+1] if direct_out else None)
+@@ -280,6 +323,7 @@
+     def __init__(self):
+         self.endpoint = None
+         self.stages = None
++        self.parts = None
+ 
+ 
+ # Preserve the original forward-only import for existing callers.
+@@ -308,18 +352,19 @@
+             or weights.numel() != 21*len(flags)):
+         raise ValueError('Stage-eta packet does not match its DOPRI5 decisions')
+     shapes = tuple(x.shape for x in operators)
++    parts = None
+     if workspace is None:
+         current = torch.cat([x.reshape(-1) for x in operators])
+         k = torch.empty((7, current.numel()), device=current.device, dtype=current.dtype)
+     else:
+         # The previous endpoint already backs the component views in the shard.
+         if workspace.endpoint is None:
+-            workspace.endpoint = torch.cat([x.reshape(-1) for x in operators])
+-            workspace.stages = workspace.endpoint.new_empty((6, workspace.endpoint.numel()))
++            _init_replay_workspace(workspace, operators, config)
++        parts = workspace.parts
+         current = workspace.endpoint
+         k = workspace.stages
+     if initial_f0 is None:
+-        _operator_rhs(eta2[0], eta4[0], current, no, k[0], shapes, config.operator_out)
++        _operator_rhs(eta2[0], eta4[0], current, no, k[0], shapes, config.operator_out, parts)
+     elif workspace is None:
+         k[0].copy_(initial_f0)
+     all_weights = weights.split((1, 2, 3, 4, 5, 6) * len(flags))
+@@ -340,7 +385,7 @@
+                 destination = k[0] if accepted else k[1]
+             else:
+                 destination = k[i+1]
+-            _operator_rhs(eta2[stage+fresh], eta4[stage+fresh], yi, no, destination, shapes, config.operator_out)
++            _operator_rhs(eta2[stage+fresh], eta4[stage+fresh], yi, no, destination, shapes, config.operator_out, parts)
+         if accepted:
+             current = yi
+             if workspace is None and attempt+1 < len(flags):
+@@ -352,4 +397,4 @@
+     else:
+         workspace.endpoint = current
+         f1 = k[0]
+-    return ode._TupleRHSOut._flat_views(current, shapes), calls, f1
++    return _replay_views(current, shapes, parts), calls, f1

@@ -1,0 +1,68 @@
+--- a/flow_imb_optimized/tests/test_eta_pipeline.py
++++ b/flow_imb_optimized/tests/test_eta_pipeline.py
+@@ -6,6 +6,7 @@
+ import threading
+ import unittest
+ from unittest.mock import Mock, patch
++import weakref
+ 
+ import torch
+ 
+@@ -39,6 +40,57 @@
+ 
+ 
+ class EtaPipelineTests(unittest.TestCase):
++    def test_first_operator_view_does_not_pin_previous_segment_during_replay(self):
++        class CudaView(torch.Tensor):
++            @property
++            def is_cuda(self):
++                return True
++
++        # Keep the actual view shapes and lifetime without allocating the
++        # roughly 2 GiB endpoint used by a 16-site n=64 shard.
++        def views(flat):
++            return tuple(part.view(shape).as_subclass(CudaView)
++                         for part, shape in zip(flat.split(sizes), shapes))
++
++        stream = _Stream()
++        for setting, b, n, packed in [('0', 12, 49, False), ('1', 12, 49, True), ('1', 16, 64, False)]:
++            with self.subTest(setting=setting, b=b, n=n), patch.dict(os.environ, QDS_ETA_PACK_O=setting), \
++                    patch('torch.cuda.Stream', return_value=stream), patch('torch.cuda.Event', _Event), \
++                    patch('torch.cuda.device', return_value=nullcontext()), \
++                    patch('torch.cuda.stream', return_value=nullcontext()):
++                shapes = ((b, n, n), (b,) + (n,) * 4) * 2
++                sizes = (b * n**2, b * n**4) * 2
++                flat = torch.empty(sum(sizes), device='meta', dtype=torch.float32)
++                states = [list(views(flat))]
++                old_view, old_endpoint = weakref.ref(states[0][0]), weakref.ref(flat)
++                del flat
++                visits = 0
++
++                def replay(operators, payload, flags, no, *, optimizations, _workspace):
++                    nonlocal visits
++                    self.assertIs(_workspace.pack_components, packed)
++                    if visits == 0:
++                        self.assertIs(operators[0], old_view())
++                        self.assertIsNotNone(old_endpoint())
++                    else:
++                        self.assertIsNone(old_view())
++                        self.assertIsNone(old_endpoint())
++                    visits += 1
++                    _workspace.endpoint = torch.empty(sum(sizes), device='meta', dtype=torch.float32)
++                    return views(_workspace.endpoint), 6
++
++                runner = ReverseEtaBroadcast([torch.device('cuda:0')], [stream], [stream], stream,
++                                             [(None, None)], None, 1e-6, 1e-6, False, threading.Event())
++                inbox = queue.Queue()
++                for _ in range(2):
++                    inbox.put(((Mock(),) * 3, _Event(), (True,), True, queue.Queue()))
++                inbox.put(None)
++                # A mock recording replay arguments would itself keep the views alive.
++                with patch('flow_imb_optimized.eta_pipeline.replay_eta_packet', replay):
++                    runner.consume_segment(0, inbox, _Event(), states, range(b), 0.)
++                runner.close()
++                self.assertEqual(visits, 2)
++
+     def test_component_packing_is_opt_in_for_supported_cuda_shards_only(self):
+         stream = _Stream()
+         device = torch.device('cuda:0')

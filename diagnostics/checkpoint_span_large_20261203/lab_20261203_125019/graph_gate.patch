@@ -1,0 +1,22 @@
+--- flow_imb_optimized/pipeline.py	2026-12-03 03:52:43.168846600 +0000
++++ graph_ab_source/flow_imb_optimized/pipeline.py	2026-12-03 05:11:39.059900663 +0000
+@@ -610,7 +610,7 @@
+ 
+     # Small joint solves dispatch many short CUDA kernels from concurrent host
+     # threads. Capture a single trial on each rank before those threads start.
+-    use_graph = (multigpu_trial_graph and len(forward_devices) > 1 and len(grid) >= 65
++    use_graph = (multigpu_trial_graph and len(grid) >= 65
+                  and rhs_backend == 'axis_tail_k' and ode_backend == 'lowmem'
+                  and solver == 'dopri5' and ode_error_control == 'hamiltonian'
+                  and torch.version.hip is None
+--- flow_imb_optimized/trial_graph.py	2026-12-03 03:33:41.236481700 +0000
++++ graph_ab_source/flow_imb_optimized/trial_graph.py	2026-12-03 05:11:39.059900663 +0000
+@@ -75,7 +75,7 @@
+     operators = [torch.Size((batch, n, n)), torch.Size((batch,) + (n,) * 4)]
+     shapes = tuple(components + operators * (2 if reverse else 1))
+     state_bytes = 4 * sum(shape.numel() for shape in shapes)
+-    if state_bytes > 8 * 1024**2:
++    if state_bytes > 80 * 1024**2:
+         return None
+     device = masks[0].device
+     with torch.cuda.device(device), torch.no_grad(), torch.autocast("cuda", enabled=False):

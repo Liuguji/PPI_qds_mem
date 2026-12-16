@@ -1,0 +1,107 @@
+--- a/flow_imb_optimized/stage_eta.py
++++ b/flow_imb_optimized/stage_eta.py
+@@ -16,6 +16,7 @@
+         self.emit = emit
+         self.max_attempts = max_attempts
+         self.reverse = reverse
++        self._forward_eta_controller = not reverse
+         self.etas = [initial_eta] if initial_eta is not None else []
+         self.weights = []
+         self.flags = []
+--- a/flow_imb_optimized/ode_lowmem.py
++++ b/flow_imb_optimized/ode_lowmem.py
+@@ -9,6 +9,7 @@
+ """
+ import importlib
+ import types
++import threading
+ 
+ import torch
+ from .kernels.stage_reduce import stage_sum
+@@ -33,6 +34,7 @@
+     def __init__(self, shapes, original_norm):
+         self.sizes = tuple(shape.numel() for shape in shapes[:2])
+         self.original_norm = original_norm
++        self.chunk_elements = _H_ERROR_CHUNK_ELEMENTS
+ 
+     def __call__(self, flat):
+         # Initial-step selection and general fallback retain the original norm.
+@@ -57,8 +59,8 @@
+     roots = []
+     for size in norm.sizes:
+         scaled = None
+-        for offset in range(0, size, _H_ERROR_CHUNK_ELEMENTS):
+-            left, right = start + offset, start + min(offset + _H_ERROR_CHUNK_ELEMENTS, size)
++        for offset in range(0, size, norm.chunk_elements):
++            left, right = start + offset, start + min(offset + norm.chunk_elements, size)
+             rt = rtol if rtol.numel() == 1 else rtol[left:right]
+             at = atol if atol.numel() == 1 else atol[left:right]
+             error_tol = at + rt * torch.maximum(y0_h[left:right].abs(), y1_h[left:right].abs())
+@@ -244,8 +246,13 @@
+         k = torch.empty(*f0.shape, stages, dtype=y0.dtype, device=y0.device)
+         k[..., 0].copy_(f0)
+         f1 = None
++    autonomous_eta = getattr(func, '_forward_eta_controller', False)
+     for i, (alpha, beta) in enumerate(zip(tableau.alpha, tableau.beta)):
+-        if alpha == 1.:
++        # The forward stage-eta RHS depends only on H. A CUDA boolean read to
++        # select the unused stage time would synchronize the producer six times.
++        if autonomous_eta:
++            ti, perturb = t0, Perturb.NONE
++        elif alpha == 1.:
+             ti, perturb = t1, Perturb.PREV
+         else:
+             ti, perturb = t0 + alpha * dt, Perturb.NONE
+@@ -369,10 +376,31 @@
+                             'h_only_error', 'h_only_vector', 'endpoint_shortcut',
+                             'release_solver_y0', 'six_column_k')}
+ 
++        # The H producer owns this thread for the whole forward solve.
++        # Key by CUDA stream as initialization copies are stream ordered.
++        _forward_constants = threading.local()
++
+         def __init__(self, *args, initial_f0=None, **kwargs):
+             if torch.is_grad_enabled():
+                 raise RuntimeError('lowmem dopri5 is for torch.no_grad() inference only')
++            cache_key = None
++            cached = None
++            if (getattr(kwargs.get('func'), '_forward_eta_controller', False)
++                    and kwargs['y0'].is_cuda
++                    and isinstance(kwargs['rtol'], (int, float))
++                    and isinstance(kwargs['atol'], (int, float))):
++                y = kwargs['y0']
++                cache_key = (y.device, y.dtype, torch.cuda.current_stream(y.device).cuda_stream,
++                             kwargs['rtol'], kwargs['atol'], kwargs['max_num_steps'])
++                cached = getattr(self._forward_constants, 'entry', None)
++                if cached is not None and cached[0] == cache_key:
++                    self.tableau, self.mid = cached[1:3]
++                    kwargs.update(cached[3])
+             super().__init__(*args, **kwargs)
++            if cache_key is not None and (cached is None or cached[0] != cache_key):
++                constants = {name: getattr(self, name) for name in ('rtol', 'atol', 'min_step',
++                    'max_step', 'safety', 'ifactor', 'dfactor', 'max_num_steps')}
++                self._forward_constants.entry = (cache_key, self.tableau, self.mid, constants)
+             self._initial_f0 = initial_f0
+ 
+         def _before_integrate(self, t):
+@@ -499,6 +527,9 @@
+         func, y0, t, rtol, atol, method, options, None, ode.SOLVERS)
+     if on_rk_trial is not None:
+         func._on_rk_trial = on_rk_trial
++    forward_eta = bool(autonomous and getattr(original_func, '_forward_eta_controller', False))
++    if forward_eta:
++        func._forward_eta_controller = True
+     if initial_f0 is not None:
+         if (initial_f0.shape != flat.shape or initial_f0.dtype != flat.dtype
+                 or initial_f0.device != flat.device):
+@@ -514,6 +545,10 @@
+         func._candidate_joint_trial = original_func.replay_trial
+     if use_h_only:
+         opts['norm'] = _HamiltonianNorm(shapes, opts['norm'])
++        if forward_eta:
++            # Elementwise normalization may be batched more broadly; the final
++            # RMS still reduces the same complete contiguous tensor in one call.
++            opts['norm'].chunk_elements = _ERROR_CHUNK_ELEMENTS
+         func._h_error_sizes = tuple(shape.numel() for shape in shapes[:2])
+     solver = ode.SOLVERS[method](func=func, y0=flat, rtol=rtol, atol=atol, **opts)
+     if not config.endpoint_output:

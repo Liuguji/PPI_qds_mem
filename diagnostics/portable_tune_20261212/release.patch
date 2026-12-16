@@ -1,0 +1,511 @@
+--- a/flow_imb_optimized/kernels/triton_eta.py
++++ b/flow_imb_optimized/kernels/triton_eta.py
+@@ -10,16 +10,17 @@
+     eta4 += vint
+ 
+ This module fuses the first four into one pass that writes ``hint0`` and
+-``vint`` and never materialises the ``n**4`` gap broadcast.  The four-term
+-contraction (``con42``) is deliberately left untouched; fusing it is a
+-separate step with its own validation.
++``vint`` and never materialises the ``n**4`` gap broadcast.  For canonical
++masks a second kernel evaluates only the four nonzero index patterns of
++the diagonal commutator.
+ 
+ Correctness contract
+ --------------------
+ * Inputs are read-only.
+ * Both outputs own their storage.
+-* The arithmetic order matches ``build_eta_optimized`` exactly, so a bitwise
+-  comparison is expected rather than merely a tolerance comparison.
++* The elementwise pass matches ``build_eta_optimized`` bit for bit.
++* The optional sparse update consumes its own VINT buffer. For finite
++  inputs its structurally zero entries may differ in the sign of zero.
+ 
+ The Triton kernel is optional.  When CUDA, Triton or contiguity is
+ unavailable, :func:`eta_hint_vint` falls back to the identical PyTorch
+@@ -77,6 +78,40 @@
+         vint = ((h - hint) * gap) * m
+         tl.store(HINT0 + offs, hint, mask=mask)
+         tl.store(VINT + offs, vint, mask=mask)
++
++    @triton.jit
++    def _add_diag_pair(HINT, VINT, left, right, dst, v, valid):
++        # Round each product independently, just like the four dense GEMMs.
++        p = tl.load(HINT + left, valid, 0.) * v
++        q = tl.load(HINT + right, valid, 0.) * v
++        cross = tl.load(VINT + dst, valid, 0.)
++        tl.store(VINT + dst, (p - q) + cross, valid)
++
++    @triton.jit
++    def _diag_action(HINT, V2, VINT, N: tl.constexpr, BLOCK: tl.constexpr):
++        # With canonical masks only (i,i,j,k), (j,k,i,i), (j,i,i,k)
++        # and (i,k,j,i) can be nonzero. Require three distinct indices:
++        # repeated ones are masked or multiply the zero diagonal of V2.
++        t = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++        i = t // (N*N)
++        j = t // N % N
++        k = t % N
++        valid = (t < N**3) & (i != j) & (i != k) & (j != k)
++        v = tl.load(V2 + j*N + k, valid, 0.)
++        density_i = i * (N**3 + N**2)
++        density_j = j * (N**3 + N**2)
++        density_k = k * (N**3 + N**2)
++        exchange_i = i * (N**3 + 1)
++        exchange_j = j * (N**3 + 1)
++        exchange_k = k * (N**3 + 1)
++        _add_diag_pair(HINT, VINT, density_i + j*(N+1), density_i + k*(N+1),
++                       density_i + j*N + k, v, valid)
++        _add_diag_pair(HINT, VINT, density_j + i*(N+1), density_k + i*(N+1),
++                       j*N**3 + k*N**2 + i*(N+1), v, valid)
++        _add_diag_pair(HINT, VINT, exchange_j + i*(N**2+N), exchange_k + i*(N**2+N),
++                       j*N**3 + i*(N**2+N) + k, v, valid)
++        _add_diag_pair(HINT, VINT, exchange_i + j*(N**2+N), exchange_i + k*(N**2+N),
++                       exchange_i + k*N**2 + j*N, v, valid)
+ else:  # pragma: no cover - exercised on CPU-only hosts
+     _eta_hint_vint_kernel = None
+ 
+@@ -168,3 +203,37 @@
+             global _DISABLED
+             _DISABLED = True
+     return _reference(h4, energy, ex, no)
++
++
++class DiagonalLaunchError(RuntimeError):
++    """The VINT buffer must be regenerated before using the dense path."""
++
++
++_failed_diag_launches = set()
++
++
++def try_diag_action(hint, v2, vint, ex, no):
++    """Add the diagonal commutator only for unmodified solver-generated masks."""
++    n = hint.shape[0]
++    if (not hint.is_cuda or hint.dtype != torch.float32 or n**4 >= 2**31
++            or (hint.device, n) in _failed_diag_launches
++            or not triton_available() or torch.backends.cuda.matmul.allow_tf32
++            or torch.is_autocast_enabled() or torch.is_grad_enabled()
++            or not hint.is_contiguous() or not v2.is_contiguous() or not vint.is_contiguous()
++            or v2.dtype != hint.dtype or v2.device != hint.device or hint.shape != (n,) * 4
++            or vint.device != hint.device or vint.dtype != hint.dtype or vint.shape != hint.shape
++            or v2.shape != (n, n) or ex.is_inference() or no.is_inference()
++            or getattr(ex, '_qds_ex', None) != (n, ex._version)
++            or getattr(no, '_qds_no', None) != (n, no._version)):
++        return False
++    try:
++        with torch.cuda.device(hint.device):
++            _diag_action[(triton.cdiv(n**3, 256),)](
++                hint, v2, vint, n, 256, enable_fp_fusion=False)
++    except torch.cuda.OutOfMemoryError:
++        raise
++    except Exception as exc:
++        # The caller rebuilds VINT once on failure. Avoid JIT retries on every RHS.
++        _failed_diag_launches.add((hint.device, n))
++        raise DiagonalLaunchError("Triton diagonal action unavailable") from exc
++    return True
+--- a/flow_imb_optimized/ode_lowmem.py
++++ b/flow_imb_optimized/ode_lowmem.py
+@@ -246,6 +246,7 @@
+         k[..., 0].copy_(f0)
+         f1 = None
+     autonomous_eta = getattr(func, '_forward_eta_controller', False)
++    stage_weights = getattr(func, '_rk_stage_weights', None)
+     for i, (alpha, beta) in enumerate(zip(tableau.alpha, tableau.beta)):
+         # The forward stage-eta RHS depends only on H. A CUDA boolean read to
+         # select the unused stage time would synchronize the producer six times.
+@@ -256,8 +257,9 @@
+         else:
+             ti, perturb = t0 + alpha * dt, Perturb.NONE
+         if config.rk_gemv:
+-            yi = (_weighted(k[:i+1], beta * dt, y0, stage_major=True, fused=fused_stage)
+-                  if stage_major else _weighted(k[..., :i+1], beta * dt, y0))
++            weights = beta * dt if stage_weights is None else stage_weights[i]
++            yi = (_weighted(k[:i+1], weights, y0, stage_major=True, fused=fused_stage)
++                  if stage_major else _weighted(k[..., :i+1], weights, y0))
+         elif stage_major:
+             coefficient = (beta * dt).reshape((i + 1,) + (1,) * f0.ndim)
+             yi = y0 + torch.sum(k[:i+1] * coefficient, dim=0)
+--- a/flow_imb_optimized/pipeline.py
++++ b/flow_imb_optimized/pipeline.py
+@@ -615,7 +615,6 @@
+     previous_first_steps = {}
+     previous_derivatives = {}
+     derivative_cache_hits = dict(forward_joint=0, recompute_h=0, backward_joint=0)
+-    ex_h, no_h = _ex_helper_torch(n, device_h), _no_helper_torch(n, device_h)
+     # There is no useful operator batch for more GPUs than sites.  Only launch
+     # forward/reverse operator workers for GPUs that receive a non-empty batch;
+     # the remaining selected IDs are validated but do not get an output role.
+@@ -629,10 +628,9 @@
+     if reverse_eta_broadcast and len(forward_devices) < 2:
+         raise ValueError('reverse_eta_broadcast requires at least two active CUDA GPUs')
+     h_schedule = HRecomputeSchedule(operator_counts, h_recompute_policy)
+-    reverse_ids = forward_ids
+-    reverse_devices = tuple(torch.device(f'cuda:{i}') for i in reverse_ids)
+-    reverse_masks = tuple((_ex_helper_torch(n, dev), _no_helper_torch(n, dev))
+-                          for dev in reverse_devices)
++    reverse_devices = forward_devices
++    # Identical rank order and read-only masks throughout all three solve phases.
++    reverse_masks = forward_masks
+     devices = tuple(dict.fromkeys((device_h, *forward_devices, *reverse_devices)))
+     if forward_snapshot is not None:
+         current_devices = device_environment(forward_devices)
+--- a/flow_imb_optimized/rhs_kernels.py
++++ b/flow_imb_optimized/rhs_kernels.py
+@@ -321,9 +321,10 @@
+     ``hint0`` and the diagonal--offdiagonal cross term are produced by a single
+     kernel instead of four separate ``n**4`` sweeps, and the ``n**4``
+     ``gap[a, b] + gap[c, d]`` broadcast operand is never materialised.  The
+-    four-term contraction and the n**2 algebra are unchanged.
++    diagonal commutator can now use a sparse update for canonical masks.
+     """
+     from .kernels import eta_hint_vint
++    from .kernels.triton_eta import DiagonalLaunchError, try_diag_action
+ 
+     n = h2.shape[0]
+     energy = h2.diagonal()
+@@ -332,6 +333,12 @@
+     v2 = h2.clone()
+     v2.fill_diagonal_(0)
+     hint0, vint = eta_hint_vint(h4, energy, ex, no)
++    try:
++        if try_diag_action(hint0, v2, vint, ex, no):
++            return eta2, vint
++    except DiagonalLaunchError:
++        # A failed launch may have modified vint before raising.
++        hint0, vint = eta_hint_vint(h4, energy, ex, no)
+     eta4 = con42_owned(hint0, v2, no)
+     return eta2, eta4.add_(vint)
+ 
+--- a/flow_imb_optimized/stage_eta.py
++++ b/flow_imb_optimized/stage_eta.py
+@@ -42,12 +42,14 @@
+             return out
+         return dh2, dh4
+ 
+-    def begin_trial(self, dt, betas):
++    def begin_trial(self, dt, betas, *, scaled=None):
+         if self.in_trial:
+             raise RuntimeError('DOPRI5 started a new trial without deciding the previous one')
+         if len(self.flags) == self.max_attempts:
+             self.flush(final=False)
+-        self.weights.extend(beta * dt for beta in betas)
++        if scaled is None:
++            scaled = (beta * dt for beta in betas)
++        self.weights.extend(scaled)
+         self.in_trial = True
+ 
+     def callback_accept_step(self, t, state, dt):
+@@ -116,10 +118,11 @@
+ 
+ 
+ def _use_fast_forward_controller(h, config):
+-    """The validated memory envelope is the four-GPU solver's 49-site FP32 model."""
++    """One square H2 and the matching H4. Error scaling stays chunk-bounded."""
+     return (config == _TUNED_FORWARD_OPTIONS and len(h) == 2 and h[0].is_cuda
+             and h[0].dtype == h[1].dtype == torch.float32 and h[0].device == h[1].device
+-            and h[0].shape == (49, 49) and h[1].shape == (49, 49, 49, 49)
++            and h[0].ndim == 2 and h[0].shape[0] == h[0].shape[1] > 0
++            and h[1].shape == h[0].shape * 2
+             and not torch.is_autocast_enabled() and not torch.backends.cuda.matmul.allow_tf32)
+ 
+ 
+@@ -130,41 +133,56 @@
+     tab = Dopri5Solver.tableau
+     tableau = type(tab)(tab.alpha.to(device, dtype), [b.to(device, dtype) for b in tab.beta],
+                         tab.c_sol.to(device, dtype), tab.c_error.to(device, dtype))
+-    scalars = torch.tensor([0., rtol, atol, .9, 10., .2], dtype=torch.float64, device=device)
+-    return tableau, scalars.unbind()
++    scalars = torch.tensor([0., rtol, atol, .9, 10., .2, 1., 5.], dtype=torch.float64, device=device)
++    scalars[-1].reciprocal_()
++    return tableau, scalars.unbind(), torch.cat(tableau.beta)
+ 
+ 
+ def _forward_endpoint_trial(rhs, h, delta, rtol, atol, config, initial_f0, *, record_stages=True):
+     """One real DOPRI5 trial, clipped to the sole prescribed endpoint."""
+-    from torchdiffeq._impl.misc import _optimal_step_size
+     device = h[0].device
+     stream_id = torch.cuda.current_stream(device).cuda_stream if device.type == 'cuda' else None
+-    table, (zero, rt, at, safety, ifactor, dfactor) = _forward_trial_constants(
++    table, (zero, rt, at, safety, ifactor, dfactor, one, exponent), beta = _forward_trial_constants(
+         device, h[0].dtype, stream_id, rtol, atol)
+     dt = torch.tensor(delta, dtype=torch.float64, device=device)
+     flat = torch.cat([v.reshape(-1) for v in h])
+     if initial_f0.shape != flat.shape or initial_f0.device != device or initial_f0.dtype != flat.dtype:
+         raise ValueError('initial_f0 must match the flat state shape, dtype and device')
+-    assert torch.isfinite(flat).all(), 'non-finite values in H'
++    assert torch.isfinite(torch.linalg.vector_norm(flat, ord=float('inf'))), 'non-finite values in H'
+     shapes = tuple(v.shape for v in h)
+     norm = ode._HamiltonianNorm(shapes, None)
+     norm.chunk_elements = ode._ERROR_CHUNK_ELEMENTS
+     func = SimpleNamespace(_forward_eta_controller=True, _h_error_sizes=norm.sizes,
+                            _out_forward=ode._TupleRHSOut(rhs, shapes))
++    # The H step and its O replay use identical FP32 DOPRI5 weights.
++    # Scale the contiguous tableau once, then share all six views.
++    dt_state = dt.to(flat.dtype)
++    func._rk_stage_weights = (beta * dt_state).split((1, 2, 3, 4, 5, 6))
+     if record_stages:
+-        rhs.begin_trial(dt.to(flat.dtype), table.beta)
++        rhs.begin_trial(dt_state, table.beta, scaled=func._rk_stage_weights)
+     y1, f1, error, stages = ode._rk_step(func, flat, initial_f0, zero, dt, dt, table, config)
+     del stages
+     ratio = ode._hamiltonian_error_ratio(error, rt, at, flat, y1, norm)
+-    accepted = bool(ratio <= 1)
++    # Reuse the host value needed for the accept decision for both scalar
++    # branches of torchdiffeq 0.2.5's fifth-order step size update. Keep the
++    # power and factor arithmetic on device at the original float64 precision.
++    ratio_value = float(ratio)
++    accepted = ratio_value <= 1
+     if record_stages:
+         callback = rhs.callback_accept_step if accepted else rhs.callback_reject_step
+         callback(zero, h, dt)
+-    next_dt = _optimal_step_size(dt, ratio, safety, ifactor, dfactor, 5).clamp(0, float('inf'))
++    if ratio_value == 0:
++        next_dt = dt * ifactor
++    else:
++        floor = one if ratio_value < 1 else dfactor
++        factor = torch.min(ifactor, torch.max(safety / ratio.type_as(dt) ** exponent, floor))
++        next_dt = dt * factor
++    next_dt = next_dt.clamp(0, float('inf'))
+     if accepted:
+         metadata = dict(last_dt=next_dt.detach())
+         if not record_stages or not rhs.reverse:
+-            metadata['accepted_f1'] = f1.detach().clone()
++            # The tuned configuration already clones independent FSAL in _rk_step.
++            metadata['accepted_f1'] = f1.detach()
+         return (ode._TupleRHSOut._flat_views(y1, shapes), metadata), None
+     return None, next_dt
+ 
+--- /dev/null
++++ b/flow_imb_optimized/tests/test_sparse_eta.py
+@@ -0,0 +1,124 @@
++"""Independent mask checks and dispatch tests for [Hint0, V2]."""
++from pathlib import Path
++import sys
++import unittest
++from unittest.mock import patch
++
++import torch
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
++from flow_imb_optimized import rhs_kernels as kernels
++from flow_imb_optimized.kernels import triton_eta
++from flow_imb_optimized.torch_flow import _ex_helper_torch, _no_helper_torch
++
++
++def _inputs(n, device):
++    gen = torch.Generator().manual_seed(913 + n)
++    # Non-symmetric input distinguishes the four differently oriented planes.
++    h2 = torch.randn(n, n, generator=gen, dtype=torch.float32) * 0.1
++    h4 = torch.randn((n,) * 4, generator=gen, dtype=torch.float32) * 0.01
++    # Construct directly on the target device to exercise solver mask provenance.
++    return (h2.to(device), h4.to(device),
++            _ex_helper_torch(n, device), _no_helper_torch(n, device))
++
++
++class MaskAndActionTests(unittest.TestCase):
++    def test_mask_definitions(self):
++        devices = ('cpu', 'cuda') if torch.cuda.is_available() else ('cpu',)
++        for device in devices:
++            for n in (1, 2, 3, 8, 17):
++                with self.subTest(n=n, device=device):
++                    axis = torch.arange(n, device=device)
++                    a, b, c, d = torch.meshgrid(axis, axis, axis, axis, indexing='ij')
++                    ex = ((a == b) & (c == d)) | ((a == d) & (b == c))
++                    no = (a != c) & (b != d)
++                    for fn, expected in ((_ex_helper_torch, ex), (_no_helper_torch, no)):
++                        mask = fn(n, device)
++                        self.assertTrue(mask.is_contiguous())
++                        torch.testing.assert_close(mask, expected.float().flatten(), atol=0, rtol=0)
++
++    def test_four_disjoint_planes_match_dense_contraction(self):
++        for n in (1, 2, 3, 7, 16):
++            with self.subTest(n=n):
++                h2, h4, ex, no = _inputs(n, 'cpu')
++                v = h2.clone().fill_diagonal_(0)
++                hint = h4 * ex.view_as(h4)
++                expected = kernels.con42_owned(hint, v, no)
++                actual = torch.zeros_like(expected)
++                axis = torch.arange(n)
++                i, j, k = torch.meshgrid(axis, axis, axis, indexing='ij')
++                valid = (i != j) & (i != k) & (j != k)
++                i, j, k = i[valid], j[valid], k[valid]
++                w = v[j, k]
++                actual[i, i, j, k] = hint[i, i, j, j] * w - hint[i, i, k, k] * w
++                actual[j, k, i, i] = hint[j, j, i, i] * w - hint[k, k, i, i] * w
++                actual[j, i, i, k] = hint[j, i, i, j] * w - hint[k, i, i, k] * w
++                actual[i, k, j, i] = hint[i, j, j, i] * w - hint[i, k, k, i] * w
++                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
++                self.assertFalse(triton_eta.try_diag_action(hint, v, actual, ex, no))
++
++
++class SparseEtaCudaTests(unittest.TestCase):
++    def setUp(self):
++        if not triton_eta.triton_available():
++            self.skipTest('Requires CUDA with Triton enabled')
++        matmul = torch.backends.cuda.matmul
++        self.addCleanup(setattr, matmul, 'allow_tf32', matmul.allow_tf32)
++        matmul.allow_tf32 = False
++
++    @torch.no_grad()
++    def test_dispatch_and_exact_values(self):
++        for n in (2, 3, 7, 16, 49):
++            with self.subTest(n=n):
++                inputs = _inputs(n, 'cuda')
++                originals = tuple(x.clone() for x in inputs)
++                expected = kernels.build_eta_optimized(*inputs)
++                # An unnoticed fallback could otherwise make parity vacuous.
++                with patch.object(kernels, 'con42_owned', side_effect=AssertionError('dense path')):
++                    actual = kernels.build_eta_fused(*inputs)
++                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
++                torch.testing.assert_close(inputs, originals, atol=0, rtol=0)
++
++    @torch.no_grad()
++    def test_untrusted_masks_fall_back_without_writing(self):
++        for which in ('ex', 'no'):
++            for change in ('clone', 'mutate', 'view'):
++                with self.subTest(which=which, change=change):
++                    h2, h4, ex, no = _inputs(7, 'cuda')
++                    mask = ex if which == 'ex' else no
++                    if change == 'clone':
++                        mask = mask.clone()
++                    elif change == 'view':
++                        mask = mask.view_as(h4)
++                    else:
++                        # Mutating a view must invalidate the original mask, too.
++                        mask.view_as(h4)[0, 0, 1, 2] = 1 if which == 'ex' else 0
++                    if which == 'ex':
++                        ex = mask
++                    else:
++                        no = mask
++                    hint, vint = triton_eta.eta_hint_vint(h4, h2.diagonal(), ex, no)
++                    before = vint.clone()
++                    v2 = h2.clone().fill_diagonal_(0)
++                    self.assertFalse(triton_eta.try_diag_action(hint, v2, vint, ex, no))
++                    torch.testing.assert_close(vint, before, atol=0, rtol=0)
++                    expected = kernels.build_eta_optimized(h2, h4, ex, no)
++                    actual = kernels.build_eta_fused(h2, h4, ex, no)
++                    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
++
++    @torch.no_grad()
++    def test_precision_and_grad_guards(self):
++        h2, h4, ex, no = _inputs(7, 'cuda')
++        hint, vint = triton_eta.eta_hint_vint(h4, h2.diagonal(), ex, no)
++        args = (hint, h2.clone().fill_diagonal_(0), vint, ex, no)
++        with torch.enable_grad():
++            self.assertFalse(triton_eta.try_diag_action(*args))
++        with torch.autocast('cuda'):
++            self.assertFalse(triton_eta.try_diag_action(*args))
++        torch.backends.cuda.matmul.allow_tf32 = True
++        self.assertFalse(triton_eta.try_diag_action(*args))
++
++
++if __name__ == '__main__':
++    torch.set_num_threads(1)
++    unittest.main(verbosity=2)
+--- a/flow_imb_optimized/tests/test_stage_eta.py
++++ b/flow_imb_optimized/tests/test_stage_eta.py
+@@ -30,6 +30,31 @@
+ 
+ 
+ class StageEtaTests(unittest.TestCase):
++    def test_controller_shape_gate_supports_square_h_across_sizes(self):
++        from types import SimpleNamespace
++
++        def descriptor(shape, dtype=torch.float32, index=0):
++            return SimpleNamespace(shape=torch.Size(shape), ndim=len(shape), dtype=dtype,
++                                   is_cuda=True, device=torch.device('cuda', index))
++
++        opts = OptimizationOptions()
++        matmul = torch.backends.cuda.matmul
++        self.addCleanup(setattr, matmul, 'allow_tf32', matmul.allow_tf32)
++        matmul.allow_tf32 = False
++        for n in (1, 4, 25, 36, 49, 64, 81):
++            h = (descriptor((n, n)), descriptor((n,) * 4))
++            self.assertTrue(stage_eta._use_fast_forward_controller(h, opts))
++        h2, h4 = h
++        for pair in ((h2,), (descriptor((0, 0)), descriptor((0,) * 4)),
++                     (descriptor((81, 80)), h4), (descriptor((81,)), h4),
++                     (h2, descriptor((81, 81, 81, 80))),
++                     (h2, descriptor(h4.shape, dtype=torch.float64)),
++                     (h2, descriptor(h4.shape, index=1))):
++            self.assertFalse(stage_eta._use_fast_forward_controller(pair, opts))
++        self.assertFalse(stage_eta._use_fast_forward_controller(h, opts.with_overrides(rhs_out=False)))
++        matmul.allow_tf32 = True
++        self.assertFalse(stage_eta._use_fast_forward_controller(h, opts))
++
+     @torch.no_grad()
+     def test_reanchored_intervals_match_joint_solver(self):
+         generator = torch.Generator().manual_seed(934)
+--- a/flow_imb_optimized/torch_flow.py
++++ b/flow_imb_optimized/torch_flow.py
+@@ -6,7 +6,6 @@
+ # 先读两个掩码和 _extract_diag_torch，再读 con22/con42/con24，最后看生成元 η 的组装。
+ # 掩码按 n^4 展平以复用逐元素乘法；实际缩并仍以四维张量的指标语义书写。
+ 
+-import numpy as np
+ try:
+     import torch
+ except Exception:
+@@ -20,11 +19,13 @@
+     # 四次项的“对角”按占据数结构定义，并非仅保留 i=j=k=l 的主对角线。
+     # 连续四维张量 (a,b,c,d) 的展平下标为 a*n^3+b*n^2+c*n+d。
+     mask = torch.zeros(n**4, dtype=torch.float32, device=device)
+-    for i in range(n):
+-        for j in range(n):
+-            # 密度型 [i,i,j,j] 与交换型 [i,j,j,i] 都划入 Hint0；重叠位置重复赋 1 无影响。
+-            mask[i*n**3 + i*n**2 + j*n + j] = 1.0
+-            mask[i*n**3 + j*n**2 + j*n + i] = 1.0
++    view = mask.view(n, n, n, n)
++    # Each diagonal moves the repeated axis to the end. Set the two n² planes
++    # directly, including their harmless all-equal intersection.
++    view.diagonal(dim1=0, dim2=1).diagonal(dim1=0, dim2=1).fill_(1.0)  # i,i,j,j
++    view.diagonal(dim1=0, dim2=3).diagonal(dim1=0, dim2=1).fill_(1.0)  # i,j,j,i
++    if mask.is_cuda and not mask.is_inference():
++        mask._qds_ex = (n, mask._version)
+     return mask
+ 
+ 
+@@ -34,12 +35,13 @@
+     """Mask for con42 result: zeros where a==c or b==d (torch equivalent of JAX no_helper)."""
+     # 系数的两个产生指标是 a,c，两个湮灭指标是 b,d；同类指标重合的项被掩掉。
+     # 这里仅清除重复指标，不会替代完整的张量反对称化，也不是数值大小阈值。
+-    # 此辅助实现先在 CPU 构造 NumPy 掩码，再一次性传入目标设备。
+-    test = np.ones((n, n, n, n), dtype=np.float32)
+-    for i in range(n):
+-        test[i, :, i, :] = 0
+-        test[:, i, :, i] = 0
+-    return torch.tensor(test.reshape(n**4), dtype=torch.float32, device=device)
++    mask = torch.ones(n**4, dtype=torch.float32, device=device)
++    view = mask.view(n, n, n, n)
++    view.diagonal(dim1=0, dim2=2).zero_()
++    view.diagonal(dim1=1, dim2=3).zero_()
++    if mask.is_cuda and not mask.is_inference():
++        mask._qds_no = (n, mask._version)
++    return mask
+ 
+ 
+ # 原始位置：code/core/diag_routines/spinless_fermion copy.py:11093-11100
+--- a/diagnostics/n49_forward_tune_20261211/verify_controller.py
++++ b/diagnostics/n49_forward_tune_20261211/verify_controller.py
+@@ -70,9 +70,8 @@
+ 
+                 eligible = getattr(candidate, "_use_fast_forward_controller", None)
+                 if eligible is not None:
+-                    assert not eligible(values[:2], config), "production guard must exclude n=4"
+-                # Test the exact fast trial on a small system that can really
+-                # reject a step, without widening the release implementation.
++                    assert eligible(values[:2], config) == (args.device == "cuda")
++                # Exercise the same controller on CPU to cover real rejections.
+                 force_test_shape = (patch.object(candidate, "_use_fast_forward_controller",
+                                                  return_value=True)
+                                     if eligible is not None else nullcontext())
+--- a/diagnostics/n49_reverse_tune_20261212/verify_reverse.py
++++ b/diagnostics/n49_reverse_tune_20261212/verify_reverse.py
+@@ -25,7 +25,7 @@
+     h = tuple((torch.randn(shape, generator=generator) * .4).to(args.device)
+               for shape in ((n, n), (n,) * 4))
+     config = OptimizationOptions()
+-    assert not stage._use_fast_forward_controller(h, config)
++    assert stage._use_fast_forward_controller(h, config) == (args.device == "cuda")
+ 
+     def snapshot(tensor):
+         return tensor.shape, tensor.dtype, tensor.contiguous().cpu().numpy().tobytes()

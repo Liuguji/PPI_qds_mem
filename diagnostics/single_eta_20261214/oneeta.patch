@@ -1,0 +1,22 @@
+--- a/flow_imb_optimized/pipeline.py
++++ b/flow_imb_optimized/pipeline.py
+@@ -278,6 +278,8 @@
+     forward_executor="eta" integrates H on the same sampling rank and streams
+     its DOPRI5 stage generators to the fixed O shards. The original grid,
+     convergence checks and checkpoint writer observe every owner H endpoint.
++    Both eta options also support a single GPU. The local operator shard uses
++    the owner's packets directly, without a peer copy or a second H solve.
+     save_forward_to writes a lossless snapshot before physical-time evolution.
+     forward_only=True saves that snapshot and returns without running reverse.
+     resume_forward_from restores H/O and encoded H checkpoints, skipping forward
+@@ -629,10 +631,6 @@
+     forward_masks = tuple((_ex_helper_torch(n, dev), _no_helper_torch(n, dev))
+                           for dev in forward_devices)
+     operator_counts = static_operator_counts(n, len(forward_devices), operator_counts)
+-    if eta_forward and len(forward_devices) < 2:
+-        raise ValueError("forward_executor='eta' requires at least two active CUDA GPUs")
+-    if reverse_eta_broadcast and len(forward_devices) < 2:
+-        raise ValueError('reverse_eta_broadcast requires at least two active CUDA GPUs')
+     h_schedule = HRecomputeSchedule(operator_counts, h_recompute_policy)
+     reverse_devices = forward_devices
+     # Identical rank order and read-only masks throughout all three solve phases.

@@ -1,0 +1,93 @@
+--- a/flow_imb_optimized/kernels/triton_tail.py
++++ b/flow_imb_optimized/kernels/triton_tail.py
+@@ -77,6 +77,59 @@
+                            mask=tile_mask, other=0.0)
+             value = value * mask
+         tl.store(out_ptr, value, mask=tile_mask)
++
++    @triton.jit
++    def _t7_kernel(O4, W, OUT, NO, N: tl.constexpr, WIDTH: tl.constexpr,
++                          BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
++                          IDX: tl.constexpr, FENCE: tl.constexpr, GROUP: tl.constexpr, BATCH: tl.constexpr):
++        # Treat trailing b,c,d as contiguous. Optionally schedule s adjacent
++        # for the same tile to reuse the dense mask in L2 across operators.
++        if GROUP:
++            p = tl.program_id(0)
++            s = (p // GROUP) % BATCH
++            tile = (p // (GROUP * BATCH)) * GROUP + p % GROUP
++        else:
++            tile = tl.program_id(0)
++            s = tl.program_id(1)
++        col = tile * BN + tl.arange(0, BN)
++        row = tl.arange(0, BM)
++        base = s * (N * WIDTH)
++        acc = tl.zeros((BM, BN), tl.float32)
++        for start in tl.static_range(0, N - N % BK, BK):
++            k = start + tl.arange(0, BK)
++            w = tl.load(W + row[:, None] * N + k[None, :],
++                        row[:, None] < N, 0.)
++            o = tl.load(O4 + base + k[:, None] * WIDTH + col[None, :],
++                        col[None, :] < WIDTH, 0.)
++            acc = tl.dot(w, o, acc, input_precision="ieee")
++        # A single trailing p (e.g. n=49) needs one outer product, not a
++        # full 16-wide zero-padded IEEE dot. Continue in the same K order.
++        if N % BK == 1:
++            wlast = tl.load(W + row * N + (N - 1), row < N, 0.)
++            olast = tl.load(O4 + base + (N - 1) * WIDTH + col, col < WIDTH, 0.)
++            acc = tl.fma(tl.broadcast_to(wlast[:, None], (BM, BN)),
++                         tl.broadcast_to(olast[None, :], (BM, BN)), acc)
++        offsets = row[:, None] * WIDTH + col[None, :]
++        ptr = OUT + base + offsets
++        valid = (row[:, None] < N) & (col[None, :] < WIDTH)
++        old = tl.load(ptr, valid, 0.)
++        if FENCE:
++            # Never use old as the initial dot accumulator. Match the
++            # original final FP32 addition with one rounding after the dot.
++            result = tl.inline_asm_elementwise(
++                "add.rn.f32 $0, $1, $2;", constraints="=f,f,f",
++                args=[old, acc], dtype=tl.float32, is_pure=True, pack=1)
++        else:
++            result = old + acc
++        if IDX:
++            c = (col // N) % N
++            not_bd = (col // (N*N)) != col % N
++            keep = ((row[:, None] != c[None, :]) & not_bd[None, :]).to(tl.float32)
++            # Preserve signed zero on masked elements, including negative d4.
++            result *= keep
++        else:
++            result *= tl.load(NO + offsets, valid, 0.)
++        tl.store(ptr, result, valid)
+ else:  # pragma: no cover - exercised on CPU-only hosts
+     _mode_contract_kernel = None
+ 
+@@ -199,6 +252,16 @@
+     return _mode_contracts_launch(o4, eta2, out, no, apply_mask)
+ 
+ 
++def _t7_launch(o4, weight, out, no, bk, warps, idx, fence, group):
++    batch, n = o4.shape[:2]
++    width = n ** 3
++    tiles = triton.cdiv(width, 64)
++    grid = (triton.cdiv(tiles, group) * group * batch,) if group else (tiles, batch)
++    assert n % bk in (0, 1) and n <= 64
++    return _t7_kernel[grid](o4, weight, out, no, n, width, 64, 64, bk,
++                            idx, fence, group, batch, num_warps=warps)
++
++
+ def _mode_contracts_launch(o4, eta2, out, no, apply_mask):
+     weight_t = eta2.t().contiguous()
+     n = eta2.shape[0]
+@@ -211,6 +274,13 @@
+             apply_mask=False, block_cd=block_cd, num_warps=num_warps)
+     # t7: fixed b (n**2), rows are a of out[s,a,b,c,d] (n**3); the contracted
+     # p is the second o4 axis of o4[s,p,b,c,d], stepping by n**3.
++    mode = os.getenv('QDS_T7_FLAT', '')
++    if (mode and n in (49, 64) and apply_mask and o4.numel() < 2**31
++            and not torch.backends.cuda.matmul.allow_tf32 and not torch.is_autocast_enabled()):
++        bk, warps, idx, fence, group = map(int, mode.split('x'))
++        if not idx or (not no.is_inference() and getattr(no, '_qds_no', None) == (n, no._version)):
++            _t7_launch(o4, eta2, out, no, bk, warps, idx, fence, group)
++            return out
+     _launch(o4, eta2, out, no, fix_o=n * n, fix_out=n * n,
+             o_p_stride=n ** 3, out_row_stride=n ** 3, alpha=1.0,
+             apply_mask=apply_mask, block_cd=block_cd, num_warps=num_warps)

@@ -1,0 +1,732 @@
+--- /dev/null
++++ b/flow_imb_optimized/kernels/fused45.py
+@@ -0,0 +1,206 @@
++"""FP32 mode products on the two innermost axes for contiguous n=49 operator slabs."""
++import ctypes
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++import threading
++
++import torch
++
++
++# One CTA owns a 49 x 49 slab. The 8 x 8 threads each compute a 6 x 6
++# register tile plus at most two entries of the remaining row and column.
++# Accumulate each dot separately in ascending K order, matching the two
++# FP32 GEMMs including the original subtraction and addition rounding.
++_SOURCE = r"""
++#include <cuda_runtime.h>
++
++template<bool HEAD>
++__global__ void commutator(const float *__restrict__ x, const float *__restrict__ w,
++                           const float *__restrict__ t2, float *__restrict__ dst) {
++    constexpr int N = 49, NN = N*N;
++    int tid = threadIdx.x, tx = tid%8, ty = tid/8, base = blockIdx.x * NN;
++    int site = blockIdx.x / NN, ab = blockIdx.x % NN;
++    // t2 from einsum is laid out as (site,b,a,c,d).
++    int swap = ((ab%N)*N + ab/N - ab)*NN;
++    auto start = [&](int p, float prod) {
++        return HEAD ? prod : __fsub_rn(dst[p],prod);
++    };
++    auto finish = [&](int p, float left, float prod) {
++        return HEAD ? __fadd_rn(__fsub_rn(left,prod), t2[p+swap])
++                    : __fadd_rn(left,prod);
++    };
++    __shared__ float m[NN], e[NN];
++    #pragma unroll
++    for (int j=0; j<NN; j+=64) {
++        int k = j+tid;
++        if (k<NN) {
++            m[k] = x[(HEAD ? ab*NN : base)+k];
++            e[k] = w[(HEAD ? site*NN : 0)+k];
++        }
++    }
++    __syncthreads();
++
++    float val[6][6], last_r = 0.f, last_c = 0.f;
++    #pragma unroll
++    for (int pass=0; pass<2; ++pass) {
++        const float *a = pass ? e : m, *b = pass ? m : e;
++        float acc[6][6] = {}, row = 0.f, col = 0.f;
++        #pragma unroll 7
++        for (int k=0; k<N; ++k) {
++            float ar[6], bc[6];
++            #pragma unroll
++            for (int i=0; i<6; ++i) {
++                ar[i] = a[(ty+i*8)*N+k];
++                bc[i] = b[k*N+tx+i*8];
++            }
++            #pragma unroll
++            for (int i=0; i<6; ++i) {
++                #pragma unroll
++                for (int j=0; j<6; ++j)
++                    acc[i][j] = __fmaf_rn(ar[i],bc[j],acc[i][j]);
++            }
++            int q = tid<N ? tid : 0;
++            row = __fmaf_rn(a[(N-1)*N+k],b[k*N+q],row);
++            col = __fmaf_rn(a[q*N+k],b[k*N+N-1],col);
++        }
++        #pragma unroll
++        for (int i=0; i<6; ++i) {
++            #pragma unroll
++            for (int j=0; j<6; ++j) {
++                int p = base+(ty+i*8)*N+tx+j*8;
++                if (pass==0) val[i][j] = start(p,acc[i][j]);
++                else dst[p] = finish(p,val[i][j],acc[i][j]);
++            }
++        }
++        if (tid<N) {
++            int r = base+(N-1)*N+tid, c = base+tid*N+(N-1);
++            if (pass==0) {
++                last_r = start(r,row);
++                if (tid<N-1) last_c = start(c,col);
++            } else {
++                dst[r] = finish(r,last_r,row);
++                if (tid<N-1) dst[c] = finish(c,last_c,col);
++            }
++        }
++    }
++}
++
++extern "C" int run(int slabs, const float *x, const float *w,
++                   const float *t2, float *dst, cudaStream_t stream) {
++    if (t2) commutator<true><<<slabs,64,0,stream>>>(x,w,t2,dst);
++    else commutator<false><<<slabs,64,0,stream>>>(x,w,nullptr,dst);
++    return (int)cudaGetLastError();
++}
++"""
++
++_lock = threading.Lock()
++_runners = {}
++_failed = set()
++_used = set()
++
++
++def _build(arch):
++    nvcc = shutil.which('nvcc')
++    if not nvcc:
++        candidate = Path(os.environ.get('CUDA_HOME', '/usr/local/cuda')) / 'bin' / 'nvcc'
++        if not candidate.is_file():
++            return None
++        nvcc = str(candidate)
++    # No shell, persistent writable binary cache, or Python/C++ headers.
++    with tempfile.TemporaryDirectory(prefix='qds_fused45_') as tmp:
++        path = Path(tmp)
++        (path / 'kernel.cu').write_text(_SOURCE)
++        subprocess.run([os.path.abspath(nvcc), '-O3', '-std=c++17', '-arch=sm_%d%d' % arch,
++                        '-Xcompiler=-fPIC', '--shared', 'kernel.cu', '-o', 'kernel.so'],
++                       cwd=tmp, check=True, capture_output=True, timeout=90)
++        run = ctypes.CDLL(str(path / 'kernel.so')).run
++        run.argtypes = [ctypes.c_int] + [ctypes.c_void_p]*5
++        run.restype = ctypes.c_int
++        return run
++
++
++def _runner(arch):
++    # Concurrent per-device workers share one compilation per architecture.
++    if arch not in _runners:
++        with _lock:
++            if arch not in _runners:
++                try:
++                    _runners[arch] = _build(arch)
++                except (OSError, subprocess.SubprocessError, AttributeError):
++                    _runners[arch] = None
++    return _runners[arch]
++
++
++def available_for(dst, o4, eta2):
++    return (sys.platform == 'linux' and not os.environ.get('QDS_DISABLE_FUSED45')
++            and dst.is_cuda and torch.version.hip is None and dst.device not in _failed
++            and dst.ndim == 5 and dst.shape[1:] == (49,)*4 and 0 < dst.numel() < 2**31
++            and o4.shape == dst.shape and eta2.shape == (49,49)
++            and dst.device == o4.device == eta2.device
++            and dst.dtype == o4.dtype == eta2.dtype == torch.float32
++            and all(x.is_contiguous() and not x.is_neg() for x in (dst, o4, eta2))
++            and not torch.backends.cuda.matmul.allow_tf32
++            and not torch.is_autocast_enabled() and not torch.is_grad_enabled())
++
++
++def used_shapes():
++    return sorted(_used)
++
++
++def try_accumulate(dst, o4, eta2):
++    """Return False before any write if unavailable. Rebuild dst on launch error."""
++    if not available_for(dst, o4, eta2):
++        return False
++    device = dst.device
++    key = (device.index, dst.shape[0])
++    with torch.cuda.device(device):
++        if key not in _used and torch.cuda.is_current_stream_capturing():
++            return False
++        run = _runner(torch.cuda.get_device_capability(device))
++        if run is None:
++            _failed.add(device)
++            return False
++        try:
++            code = run(dst.numel()//(49*49), o4.data_ptr(), eta2.data_ptr(), None,
++                       dst.data_ptr(), torch.cuda.current_stream().cuda_stream)
++            if code:
++                raise RuntimeError(f'fused45 launch failed with CUDA error {code}')
++        except Exception:
++            _failed.add(device)
++            raise
++    _used.add(key)
++    return True
++
++
++def try_head(dst, eta4, o2):
++    # Called only after the n=49 fused head layout and FP32 checks.
++    device = dst.device
++    if (sys.platform != 'linux' or not dst.is_cuda or os.environ.get('QDS_DISABLE_NATIVE_HEAD')
++            or dst.ndim != 5 or dst.shape[1:] != (49,)*4 or dst.shape[0] not in (11, 12, 13)
++            or eta4.shape != dst.shape[1:] or o2.shape != (dst.shape[0], 49, 49)
++            or not all(t.device == device and t.dtype == torch.float32 and t.is_contiguous()
++                       for t in (dst, eta4, o2))
++            or torch.backends.cuda.matmul.allow_tf32
++            or device in _failed or torch.is_grad_enabled() or torch.is_autocast_enabled()
++            or any(x.is_neg() for x in (dst, eta4, o2))):
++        return False
++    with torch.cuda.device(device):
++        if torch.cuda.is_current_stream_capturing():
++            return False
++        run = _runner(torch.cuda.get_device_capability(device))
++        if run is None:
++            _failed.add(device)
++            return False
++        t2 = torch.einsum('sbf,abcd->safcd', o2, eta4)
++        if t2.dtype != torch.float32 or not t2.permute(0, 2, 1, 3, 4).is_contiguous():
++            return False
++        code = run(dst.numel()//(49*49), eta4.data_ptr(), o2.data_ptr(), t2.data_ptr(),
++                   dst.data_ptr(), torch.cuda.current_stream().cuda_stream)
++        if code:
++            _failed.add(device)
++            return False
++    return True
+--- a/flow_imb_optimized/kernels/head_middle.py
++++ b/flow_imb_optimized/kernels/head_middle.py
+@@ -69,6 +69,10 @@
+     """Write t0-t1+t2 after available_for. On failure the caller must reset dst."""
+     key = (dst.device.index, dst.shape[0])
+     try:
++        from . import fused45
++        if fused45.try_head(dst, eta4, o2):
++            _used.add(key)
++            return True
+         # Reversing the operands changes the BLAS output strides. Read both
+         # layouts directly, in the same operation order as two eager updates.
+         # One tall GEMM in place of the batch of narrow products. Consume
+--- a/flow_imb_optimized/kernels/triton_tail.py
++++ b/flow_imb_optimized/kernels/triton_tail.py
+@@ -77,6 +77,40 @@
+                            mask=tile_mask, other=0.0)
+             value = value * mask
+         tl.store(out_ptr, value, mask=tile_mask)
++
++    @triton.jit
++    def _grouped_t7_kernel(O4, W, OUT, NO,
++                           N: tl.constexpr, WIDTH: tl.constexpr,
++                           TILE: tl.constexpr, BK: tl.constexpr,
++                           GROUP: tl.constexpr, BATCH: tl.constexpr):
++        # Flatten (b,c,d). Run GROUP consecutive tiles per s before cycling
++        # through the other operators, which use the same dense NO tile.
++        p = tl.program_id(0)
++        s = (p // GROUP) % BATCH
++        tile = (p // (GROUP * BATCH)) * GROUP + p % GROUP
++        col = tile * TILE + tl.arange(0, TILE)
++        row = tl.arange(0, TILE)
++        base = s * (N * WIDTH)
++        acc = tl.zeros((TILE, TILE), tl.float32)
++        for start in tl.static_range(0, N - N % BK, BK):
++            k = start + tl.arange(0, BK)
++            w = tl.load(W + row[:, None] * N + k[None, :],
++                        row[:, None] < N, 0.)
++            o = tl.load(O4 + base + k[:, None] * WIDTH + col[None, :],
++                        col[None, :] < WIDTH, 0.)
++            acc = tl.dot(w, o, acc, input_precision="ieee")
++        # At n=49 finish p=48 with a single outer product in the same K order.
++        if N % BK == 1:
++            wlast = tl.load(W + row * N + (N - 1), row < N, 0.)
++            olast = tl.load(O4 + base + (N - 1) * WIDTH + col, col < WIDTH, 0.)
++            acc = tl.fma(tl.broadcast_to(wlast[:, None], (TILE, TILE)),
++                         tl.broadcast_to(olast[None, :], (TILE, TILE)), acc)
++        offsets = row[:, None] * WIDTH + col[None, :]
++        ptr = OUT + base + offsets
++        valid = (row[:, None] < N) & (col[None, :] < WIDTH)
++        result = tl.load(ptr, valid, 0.) + acc
++        result *= tl.load(NO + offsets, valid, 0.)
++        tl.store(ptr, result, valid)
+ else:  # pragma: no cover - exercised on CPU-only hosts
+     _mode_contract_kernel = None
+ 
+@@ -199,6 +233,37 @@
+     return _mode_contracts_launch(o4, eta2, out, no, apply_mask)
+ 
+ 
++_failed_grouped_t7 = set()
++
++
++def _use_grouped_t7(o4, no, apply_mask, block_cd, num_warps):
++    batch, n = o4.shape[:2]
++    return (((n == 49 and batch in (11, 12, 13)) or (n == 64 and batch == 16))
++            and apply_mask and no.numel() == n**4
++            and block_cd == 64 and num_warps == 4
++            and not torch.backends.cuda.matmul.allow_tf32
++            and not torch.is_autocast_enabled()
++            and (o4.device, n) not in _failed_grouped_t7)
++
++
++def _grouped_t7(o4, eta2, out, no):
++    batch, n = o4.shape[:2]
++    width = n ** 3
++    tile, group = 64, 8
++    bk = 16 if n == 49 else 64
++    grid = (triton.cdiv(width, tile * group) * group * batch,)
++    try:
++        _grouped_t7_kernel[grid](o4, eta2, out, no, n, width, tile, bk,
++                                 group, batch, num_warps=4)
++    except torch.cuda.OutOfMemoryError:
++        raise
++    except Exception:
++        # The caller rebuilds all terms after a possible partial write.
++        # Future calls retain the original t6/t7 kernels on this device.
++        _failed_grouped_t7.add((o4.device, n))
++        raise
++
++
+ def _mode_contracts_launch(o4, eta2, out, no, apply_mask):
+     weight_t = eta2.t().contiguous()
+     n = eta2.shape[0]
+@@ -211,6 +276,9 @@
+             apply_mask=False, block_cd=block_cd, num_warps=num_warps)
+     # t7: fixed b (n**2), rows are a of out[s,a,b,c,d] (n**3); the contracted
+     # p is the second o4 axis of o4[s,p,b,c,d], stepping by n**3.
++    if _use_grouped_t7(o4, no, apply_mask, block_cd, num_warps):
++        _grouped_t7(o4, eta2, out, no)
++        return out
+     _launch(o4, eta2, out, no, fix_o=n * n, fix_out=n * n,
+             o_p_stride=n ** 3, out_row_stride=n ** 3, alpha=1.0,
+             apply_mask=apply_mask, block_cd=block_cd, num_warps=num_warps)
+--- a/flow_imb_optimized/rhs_kernels.py
++++ b/flow_imb_optimized/rhs_kernels.py
+@@ -7,7 +7,7 @@
+ 
+ import torch
+ 
+-from .kernels import head_middle
++from .kernels import fused45, head_middle
+ from .kernels.perm_accum import perm_add
+ from .kernels.triton_fused4 import available_for as fused4_available, fused4_head
+ from .optimization import RHS_BACKENDS
+@@ -222,8 +222,8 @@
+     """``operator_axis_tail`` with t6/t7 and the mask folded into Triton.
+ 
+     At n=64 the four t0/t1/t4/t5 terms use the fused Triton head, where the
+-    former 49-to-64 padding waste disappears.  Other sizes keep t4/t5 on
+-    vendor BLAS because they are tall GEMMs that already reach 11-15 TFLOPS.
++    former 49-to-64 padding waste disappears.  At n=49 a CUDA kernel fuses t4/t5
++    on 49x49 slabs. Other sizes and unsupported setups keep vendor BLAS.
+     t6/t7 remain the contractions that ``baddbmm`` splits into batches of tiny
+     n x n products; the tail kernel keeps (c, d) as one long N axis and applies
+     the antisymmetry mask in the t7 epilogue, so the separate ``d4 * no`` pass
+@@ -259,13 +259,21 @@
+             fused = False
+     if not fused:
+         d4 = head_terms(eta4, o2, batch, n, out=out)
+-        # t4 then t5, exactly as in operator_axis_tail.
+-        dest = d4.reshape(-1, n)
+-        torch.addmm(dest, o4.reshape(-1, n), eta2, beta=1, alpha=-1, out=dest)
+-        dest = d4.reshape(batch * n * n, n, n)
+-        torch.baddbmm(dest, eta2.expand(batch * n * n, -1, -1),
+-                      o4.reshape(batch * n * n, n, n),
+-                      beta=1, alpha=1, out=dest)
++        pair = False
++        if tail_available and n == 49:
++            try:
++                pair = fused45.try_accumulate(d4, o4, eta2)
++            except Exception:
++                # A failed launch can leave a partially updated destination.
++                d4 = head_terms(eta4, o2, batch, n, out=out)
++        if not pair:
++            # t4 then t5, exactly as in operator_axis_tail.
++            dest = d4.reshape(-1, n)
++            torch.addmm(dest, o4.reshape(-1, n), eta2, beta=1, alpha=-1, out=dest)
++            dest = d4.reshape(batch * n * n, n, n)
++            torch.baddbmm(dest, eta2.expand(batch * n * n, -1, -1),
++                          o4.reshape(batch * n * n, n, n),
++                          beta=1, alpha=1, out=dest)
+     if not tail_available:
+         for leading, width, left, sign in (
+                 (batch*n, n*n, eta2.T, -1), (batch, n**3, eta2, 1)):
+@@ -352,6 +360,22 @@
+     return eta2, eta4, dh2, dh4
+ 
+ 
++def _con42_axis(a, b, no):
++    """Accumulate the four mode products directly into a private contiguous tensor."""
++    n = a.shape[0]
++    result = torch.mm(a.view(n**3, n), b).view_as(a)
++    # Broadcast only the small left factor. The tensor keeps its original
++    # layout for both middle contractions (over c and b, respectively).
++    for count, width, left, sign in (
++            (n*n, n, b, -1), (n, n*n, b.T, 1)):
++        dest = result.view(count, n, width)
++        torch.baddbmm(dest, left.expand(count, -1, -1), a.view(count, n, width),
++                      beta=1, alpha=sign, out=dest)
++    dest = result.view(n, n**3)
++    torch.addmm(dest, b, a.view(n, n**3), beta=1, alpha=-1, out=dest)
++    return result.mul_(no.reshape_as(a))
++
++
+ def h_optimized_fused(h2, h4, ex, no, reverse=False):
+     """``h_optimized`` with the fused eta assembly."""
+     eta2, eta4 = build_eta_fused(h2, h4, ex, no)
+@@ -360,8 +384,16 @@
+         eta2.neg_()
+         eta4.neg_()
+     dh2 = _con22_torch(eta2, h2)
+-    dh4 = con42_owned(eta4, h2, no)
+-    dh4.sub_(con42_owned(h4, eta2, no))
++    # For large contiguous H states the two middle products can be
++    # batched directly on their axes, without transposing the n**4 input.
++    contract = con42_owned
++    if (h4.is_cuda and torch.version.hip is None and h2.shape[0] >= 49 and h2.dtype == h4.dtype == torch.float32
++            and not torch.is_grad_enabled() and not torch.is_autocast_enabled()
++            and not torch.backends.cuda.matmul.allow_tf32
++            and all(x.is_contiguous() and not x.is_neg() for x in (h4, h2, eta4, eta2))):
++        contract = _con42_axis
++    dh4 = contract(eta4, h2, no)
++    dh4.sub_(contract(h4, eta2, no))
+     return eta2, eta4, dh2, dh4
+ 
+ 
+--- /dev/null
++++ b/flow_imb_optimized/tests/test_fused45.py
+@@ -0,0 +1,91 @@
++"""Compilation, fallback and exact CUDA parity of the n=49 commutator."""
++from concurrent.futures import ThreadPoolExecutor
++import os
++from pathlib import Path
++import shutil
++import time
++import unittest
++from unittest.mock import patch
++
++import torch
++
++from flow_imb_optimized import rhs_kernels as rhs
++from flow_imb_optimized.kernels import fused45 as pair, triton_tail
++
++
++class Fused45Tests(unittest.TestCase):
++    def test_compile_once_per_arch_and_cache_build_failures(self):
++        def build(arch):
++            time.sleep(0.01)
++            if arch == (9, 0):
++                raise OSError('nvcc unavailable')
++            return object()
++
++        with patch.object(pair, '_runners', {}), patch.object(pair, '_build', side_effect=build) as compile_one:
++            with ThreadPoolExecutor(max_workers=4) as pool:
++                runners = list(pool.map(pair._runner, [(8, 0)]*4))
++                failures = list(pool.map(pair._runner, [(9, 0)]*4))
++            self.assertIsNotNone(runners[0])
++            self.assertTrue(all(run is runners[0] for run in runners))
++            self.assertEqual(failures, [None]*4)
++            self.assertEqual(compile_one.call_count, 2)
++
++    def test_missing_compiler(self):
++        with patch.object(shutil, 'which', return_value=None), patch.object(Path, 'is_file', return_value=False):
++            self.assertIsNone(pair._build((8, 0)))
++
++    @torch.no_grad()
++    def test_partial_failure_rebuilds_head_before_blas(self):
++        # Meta tensors exercise the production dispatch without allocating a slab.
++        n = 49
++        x = torch.empty((11, n, n, n, n), device='meta')
++        eta = torch.empty((n, n), device='meta')
++        eta4 = torch.empty((n,)*4, device='meta')
++        o2 = torch.empty((11, n, n), device='meta')
++        target = torch.empty_like(x)
++        with patch.object(triton_tail, 'available_for', return_value=True), \
++                patch.object(triton_tail, 'mode_contracts'), \
++                patch.object(rhs, 'head_terms', return_value=target) as head, \
++                patch.object(pair, 'try_accumulate', side_effect=RuntimeError('partial write')):
++            _, got = rhs.operator_axis_tail_k(eta, eta4, o2, x, eta4, out=target)
++            self.assertIs(got, target)
++            self.assertEqual(head.call_count, 2)
++            self.assertTrue(all(call.kwargs['out'] is target for call in head.call_args_list))
++
++    @unittest.skipUnless(torch.cuda.is_available() and torch.version.hip is None and
++                         (shutil.which('nvcc') or
++                          (Path(os.environ.get('CUDA_HOME', '/usr/local/cuda'))/'bin'/'nvcc').is_file()),
++                         'requires CUDA with nvcc')
++    @torch.no_grad()
++    def test_float_parity_with_flat_rk_offsets_and_nondefault_stream(self):
++        n = 49
++        matmul = torch.backends.cuda.matmul
++        self.addCleanup(setattr, matmul, 'allow_tf32', matmul.allow_tf32)
++        matmul.allow_tf32 = False
++        gen = torch.Generator(device='cuda').manual_seed(349)
++
++        def rand(count):
++            return torch.randn(count, generator=gen, device='cuda', dtype=torch.float32)
++
++        def slab(batch):
++            offset = batch*n*n
++            return rand(offset+batch*n**4)[offset:].view(batch,n,n,n,n)
++
++        with patch.dict(os.environ, {'QDS_DISABLE_FUSED45': ''}), \
++                patch.object(pair, '_used', set()), patch.object(pair, '_failed', set()), \
++                torch.cuda.stream(torch.cuda.Stream()):
++            weight = rand((n,n))
++            for b in (11, 12, 13):
++                x, actual, expected = slab(b), slab(b), slab(b)
++                expected.copy_(actual)
++                dest = expected.view(-1,n)
++                torch.addmm(dest,x.view(-1,n),weight,beta=1,alpha=-1,out=dest)
++                dest = expected.view(-1,n,n)
++                torch.baddbmm(dest,weight.expand(b*n*n,-1,-1),x.view(-1,n,n),out=dest)
++                self.assertFalse(pair.available_for(actual, x, weight.T))
++                self.assertTrue(pair.try_accumulate(actual, x, weight))
++                self.assertIn((actual.device.index, b), pair.used_shapes())
++                self.assertTrue(torch.equal(actual.view(torch.int32), expected.view(torch.int32)))
++                with patch.dict(os.environ, {'QDS_DISABLE_FUSED45': '1'}):
++                    self.assertFalse(pair.try_accumulate(actual, x, weight))
++                del actual, expected, dest, x
+--- /dev/null
++++ b/flow_imb_optimized/tests/test_grouped_t7.py
+@@ -0,0 +1,53 @@
++"""Dispatch and bitwise tests for the dense-mask grouped T7 kernel."""
++import unittest
++from unittest.mock import patch
++
++import torch
++
++from flow_imb_optimized.kernels import triton_tail as tt
++
++
++class GroupedT7Tests(unittest.TestCase):
++    def setUp(self):
++        self.addCleanup(setattr, torch.backends.cuda.matmul, 'allow_tf32',
++                        torch.backends.cuda.matmul.allow_tf32)
++        torch.backends.cuda.matmul.allow_tf32 = False
++
++    def test_dispatch_preserves_custom_masks_and_overrides(self):
++        with patch.object(tt, '_failed_grouped_t7', set()):
++            for n, b in ((49, 11), (49, 12), (49, 13), (64, 16)):
++                x = torch.empty((b,) + (n,)*4, device='meta')
++                no = torch.empty(n**4, device='meta')
++                self.assertTrue(tt._use_grouped_t7(x, no, True, 64, 4))
++                self.assertFalse(tt._use_grouped_t7(x, no, False, 64, 4))
++                self.assertFalse(tt._use_grouped_t7(x, no, True, 32, 4))
++                self.assertFalse(tt._use_grouped_t7(x, no, True, 64, 8))
++                self.assertFalse(tt._use_grouped_t7(x[:1], no, True, 64, 4))
++            tt._failed_grouped_t7.add((x.device, n))
++            self.assertFalse(tt._use_grouped_t7(x, no, True, 64, 4))
++
++    @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
++    @torch.no_grad()
++    def test_exact_with_arbitrary_dense_mask(self):
++        if not tt.triton_available() or torch.cuda.mem_get_info()[0] < 5 * 2**30:
++            self.skipTest('requires Triton and 5 GiB free GPU memory')
++        gen = torch.Generator(device='cuda').manual_seed(1213)
++        for n, b in ((49, 11), (49, 12), (49, 13), (64, 16)):
++            with self.subTest(n=n, batch=b):
++                def rand(size):
++                    return torch.randn(size, generator=gen, device='cuda', dtype=torch.float32)
++
++                def slab():
++                    return rand(b*n**4 + b*n*n)[b*n*n:].view(b, n, n, n, n)
++
++                x, ref, got = slab(), slab(), slab()
++                got.copy_(ref)
++                eta = rand(2*n*n)[n*n:].view(n, n)
++                no = rand(n**4)
++                no[::17] = 0.
++                tt._launch_raw(x, eta, ref, no, fix_o=n*n, fix_out=n*n,
++                               o_p_stride=n**3, out_row_stride=n**3, alpha=1.,
++                               apply_mask=True, block_cd=64, num_warps=4)
++                tt._grouped_t7(x, eta, got, no)
++                self.assertTrue(torch.equal(ref.view(torch.int32), got.view(torch.int32)))
++                del x, ref, got, eta, no
+--- /dev/null
++++ b/flow_imb_optimized/tests/test_h_axis.py
+@@ -0,0 +1,92 @@
++"""Parity, dispatch and input ownership for the fused H derivative."""
++import unittest
++from unittest.mock import patch
++
++import torch
++
++from flow_imb_optimized import rhs_kernels as kernels
++from flow_imb_optimized.torch_flow import _ex_helper_torch, _no_helper_torch
++
++
++def _inputs(n, device, offset=0, dtype=torch.float32):
++    rng = torch.Generator(device=device).manual_seed(91273 + 5*n + offset)
++    h2 = torch.randn(n, n, dtype=dtype, device=device, generator=rng)
++    storage = torch.randn(n**4 + offset, dtype=dtype, device=device, generator=rng)
++    h4 = storage[offset:].view((n,)*4)
++    return h2, h4, _ex_helper_torch(n, device), _no_helper_torch(n, device)
++
++
++class HAxisTests(unittest.TestCase):
++    @torch.no_grad()
++    def test_mode_order_and_mask(self):
++        # BLAS implementations need not round identically on CPU. Check the
++        # formula with independent, nonsymmetric inputs and a non-binary mask.
++        for n in (3, 8, 13):
++            with self.subTest(n=n):
++                b, a, _, _ = _inputs(n, 'cpu', offset=1, dtype=torch.float64)
++                mask = torch.linspace(-1., 1., a.numel(), dtype=a.dtype)
++                for m in (mask, mask.view_as(a)):
++                    expected = kernels.con42_owned(a, b, m)
++                    actual = kernels._con42_axis(a, b, m)
++                    torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
++                    self.assertTrue(actual.is_contiguous())
++
++    @torch.no_grad()
++    def test_cpu_keeps_einsum(self):
++        with patch.object(kernels, '_con42_axis', side_effect=AssertionError('CPU dispatch')):
++            kernels.h_optimized_fused(*_inputs(32, 'cpu'))
++
++    def test_recompute_backend(self):
++        for direct_out in (True, False):
++            self.assertIs(kernels.get_kernels('axis_tail_k', direct_out)[2],
++                          kernels.h_optimized_fused)
++
++
++@unittest.skipUnless(torch.cuda.is_available() and torch.version.hip is None, 'Needs CUDA')
++class HAxisCudaTests(unittest.TestCase):
++    def setUp(self):
++        matmul = torch.backends.cuda.matmul
++        self.addCleanup(setattr, matmul, 'allow_tf32', matmul.allow_tf32)
++        matmul.allow_tf32 = False
++
++    @torch.no_grad()
++    def test_stage_rhs_bitwise_both_directions(self):
++        from flow_imb_optimized.stage_eta import _StageEtaRHS
++        for n in (49, 64):
++            # Fresh allocations, H4 after H2 in a flat state, and an unaligned view.
++            for offset in sorted({0, n*n, 1}):
++                h2, h4, ex, no = inputs = _inputs(n, 'cuda', offset)
++                originals = tuple(x.clone() for x in inputs)
++                for reverse in (False, True):
++                    with self.subTest(n=n, offset=offset, reverse=reverse):
++                        with patch.object(kernels, '_con42_axis', kernels.con42_owned):
++                            expected = kernels.h_optimized_fused(*inputs, reverse=reverse)
++                        rhs = _StageEtaRHS((ex, no), None, 1, reverse=reverse)
++                        out = (torch.empty_like(h2), torch.empty_like(h4))
++                        with patch.object(kernels, '_con42_axis', wraps=kernels._con42_axis) as axis:
++                            self.assertIs(rhs(None, (h2, h4), out=out), out)
++                            self.assertEqual(axis.call_count, 2)
++                        actual = (*rhs.etas[0], *out)
++                        for got, want in zip(actual, expected):
++                            self.assertTrue(torch.equal(got.view(torch.int32), want.view(torch.int32)))
++                        for x, original in zip(inputs, originals):
++                            self.assertTrue(torch.equal(x.view(torch.int32), original.view(torch.int32)))
++
++    @torch.no_grad()
++    def test_layout_size_and_precision_guards(self):
++        h2, h4, ex, no = inputs = _inputs(49, 'cuda')
++        with patch.object(kernels, '_con42_axis', side_effect=AssertionError('unsafe dispatch')):
++            kernels.h_optimized_fused(*_inputs(16, 'cuda'))
++            kernels.h_optimized_fused(h2.T, h4, ex, no)
++            kernels.h_optimized_fused(h2, h4.transpose(0, 1), ex, no)
++            kernels.h_optimized_fused(*(v.double() for v in inputs))
++            with torch.enable_grad():
++                kernels.h_optimized_fused(*inputs)
++            with torch.autocast('cuda'):
++                kernels.h_optimized_fused(*inputs)
++            torch.backends.cuda.matmul.allow_tf32 = True
++            kernels.h_optimized_fused(*inputs)
++
++
++if __name__ == '__main__':
++    unittest.main()
+--- /dev/null
++++ b/flow_imb_optimized/tests/test_native_head.py
+@@ -0,0 +1,78 @@
++"""Optional CUDA head loader and the RK buffer layout used in production."""
++from concurrent.futures import ThreadPoolExecutor
++from pathlib import Path
++import os
++import shutil
++import time
++import unittest
++from unittest.mock import patch
++
++import torch
++
++from flow_imb_optimized.kernels import head_middle, fused45 as native_head
++
++
++class NativeHeadTests(unittest.TestCase):
++    def test_build_is_cached_by_architecture(self):
++        token = object()
++
++        def build(_arch):
++            time.sleep(.01)
++            return token
++
++        with patch.object(native_head, '_runners', {}), \
++                patch.object(native_head, '_build', side_effect=build) as make, \
++                ThreadPoolExecutor(max_workers=4) as workers:
++            results = list(workers.map(native_head._runner, [(8, 0)]*4))
++            self.assertEqual(results, [token]*4)
++            make.assert_called_once_with((8, 0))
++            native_head._runner((9, 0))
++            self.assertEqual(make.call_count, 2)
++
++    def test_missing_compiler(self):
++        with patch.object(shutil, 'which', return_value=None), \
++                patch.object(Path, 'is_file', return_value=False):
++            self.assertIsNone(native_head._build((8, 0)))
++
++    @unittest.skipUnless(torch.cuda.is_available() and torch.version.hip is None
++                         and head_middle.triton is not None and (shutil.which('nvcc') or
++                         (Path(os.environ.get('CUDA_HOME', '/usr/local/cuda'))/'bin'/'nvcc').is_file()),
++                         'requires CUDA, nvcc and Triton')
++    @torch.no_grad()
++    def test_off_axis_and_recovery(self):
++        n = 49
++        matmul = torch.backends.cuda.matmul
++        self.addCleanup(setattr, matmul, 'allow_tf32', matmul.allow_tf32)
++        matmul.allow_tf32 = False
++        gen = torch.Generator(device='cuda').manual_seed(123)
++
++        def rand(size):
++            return torch.randn(size, generator=gen, dtype=torch.float32, device='cuda')
++
++        with patch.dict(os.environ, {'QDS_N49_FUSED_HEAD': '1', 'QDS_DISABLE_NATIVE_HEAD': ''}), \
++                patch.object(native_head, '_failed', set()), patch.object(head_middle, '_failed', set()), \
++                patch.object(head_middle, '_used', set()), torch.cuda.stream(torch.cuda.Stream()):
++            a = rand(n**4+1)[1:].view((n,)*4)
++            for width in (11, 12, 13):
++                b = rand((width, n, n))
++                offset = width*n*n
++                dst = rand(offset+width*n**4)[offset:].view(width,n,n,n,n)
++                expected = torch.empty_like(dst)
++                self.assertTrue(head_middle.available_for(dst, a, b))
++                with patch.dict(os.environ, {'QDS_DISABLE_NATIVE_HEAD': '1'}):
++                    self.assertFalse(native_head.try_head(dst, a, b))
++                    self.assertTrue(head_middle.try_accumulate(expected, a, b))
++                self.assertTrue(native_head.try_head(dst, a, b))
++                self.assertTrue(torch.equal(dst.view(torch.int32), expected.view(torch.int32)))
++
++                def fail(*args):
++                    dst.fill_(float('nan'))
++                    return 1
++
++                with patch.object(native_head, '_runner', return_value=fail), \
++                        patch.object(native_head, '_failed', set()):
++                    self.assertTrue(head_middle.try_accumulate(dst, a, b))
++                    self.assertIn(dst.device, native_head._failed)
++                    self.assertTrue(torch.equal(dst.view(torch.int32), expected.view(torch.int32)))
++                del dst, expected
++

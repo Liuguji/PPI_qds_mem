@@ -41,6 +41,7 @@ from numba import jit,prange,int16
 from scipy.integrate import ode
 from .utility import nstate
 from .dyn_cython import *
+from .dynamics_exact import dyn_exact
 
 # =============================================================================
 
@@ -186,91 +187,6 @@ def dyn_con(n,num,y,tlist,method='jit'):
 
     return num_t_list2
 
-
-# @jit(nopython=True,parallel=True,fastmath=True)
-# Change all complex to complex128 if running with jit
-def dyn_exact(n,num,y,tlist):
-    """ Function to compute the 'exact' time evolution, using an analytical solution of the Heisenberg equation.
-    
-        Parameters
-        ----------
-        n : int
-            Linear system size.
-        num : array
-            Operator to be time-evolved.
-        y : array
-            Diagonal Hamiltonian used to generate the dynamics.
-        tlist : array
-            List of timesteps for the dynamical evolution.
-        method : string, optional
-            Specify which method to use to generate the RHS of the Heisenberg equation.
-            Method choices are 'einsum', 'tensordot', 'jit' and 'vectorize'.
-            The first two are built-in NumPy methods, while the latter two are custom coded for speed.
-
-    """
-
-    # Initialise list for time-evolved operator
-    num_t_list = np.zeros((len(tlist),len(y)),dtype=np.complex64)
-    # Prepare first element of list with the initial operator (t=0)
-    num_t_list[0] = num
-    
-    # Extract quadratic part of Hamiltonian from input array y
-    H = y[0:n**2]
-    H = H.reshape(n,n)
-
-    # If the system is interacting, extract interacting components of H 
-    if len(y) > n**2:
-        Hint = y[n**2::]
-        Hint = Hint.reshape(n,n,n,n)
-
-    t0 = 1
-    # Compute the time-evolved operator for every time t in input array tlist
-    for t in tlist[1::]:
-        n2 = (num.copy())[:n**2]
-        n2 = n2.reshape(n,n)
-    
-        # Initialise array to hold solution
-        sol0=np.zeros(n**2+n**4,dtype=np.complex64)
-        
-        # Initialise various arrays depending on whether the pr
-        if len(y) > n**2:
-            n4 = np.zeros(n**4,dtype=np.complex64)
-            n4[:] = (num.copy())[n**2::]
-            n4 = n4.reshape(n,n,n,n)
-
-        # If non-interacting, time evolve matrix:
-        if len(y)==n**2:
-            for i in range(n):
-                for j in range(i,n):  
-                    n2[i,j] *= np.cos((H[i,i]-H[j,j])*t)
-                    n2[j,i] *= np.cos((H[i,i]-H[j,j])*t)
-            sol0[:n**2] = n2.reshape(n**2)
-
-        # If interacting, time evolve matrix and tensor:   
-        else:
-            matb = num[:n**2].reshape(n,n)
-            for i in prange(n):
-                for j in prange(n):
-                    phase = -(H[i,i]-H[j,j])
-                    n2[i,j] *= np.cos(phase*t)
-                    
-                    for k in prange(n):
-                        for q in prange(n):
-                            n4[i,j,k,q] *= np.exp(-1j*(H[i,i]+H[k,k]-H[j,j]-H[q,q])*t)
-                            if k == q and i != j:
-                                n4[i,j,k,q] += -1j*(Hint[i,i,k,k]-Hint[j,j,k,k])*matb[i,j]*(1-np.exp(-1j*(H[i,i]-H[j,j])*t))/(H[i,i]-H[j,j])/2.
-                            if i == j and k != q:
-                                n4[i,j,k,q] += -1j*(Hint[k,k,i,i]-Hint[q,q,i,i])*matb[k,q]*(1-np.exp(-1j*(H[k,k]-H[q,q])*t))/(H[k,k]-H[q,q])/2.
-
-            # Load time-evolved operator into solution array
-            sol0[:n**2] = n2.reshape(n**2)
-            sol0[n**2:] = n4.reshape(n**4)
-    
-        # Load time-evolved operator at time t into output array num_t_list
-        num_t_list[t0] = sol0
-        t0 += 1
-                
-    return num_t_list
 
 # @jit(nopython=False)
 def tstep(n,t,H,Hint,sol0,n2,matb,n4,n6=0.,O6=False,int=True):

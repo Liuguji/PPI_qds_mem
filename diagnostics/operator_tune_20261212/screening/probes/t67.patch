@@ -1,0 +1,90 @@
+--- a/flow_imb_optimized/kernels/triton_tail.py
++++ b/flow_imb_optimized/kernels/triton_tail.py
+@@ -77,6 +77,63 @@
+                            mask=tile_mask, other=0.0)
+             value = value * mask
+         tl.store(out_ptr, value, mask=tile_mask)
++
++    @triton.jit
++    def _t67_dot(O4, W, row, fixed, cd, start,
++                 N: tl.constexpr, T: tl.constexpr, D: tl.constexpr,
++                 FIX: tl.constexpr, ROW: tl.constexpr, K: tl.constexpr):
++        # W[row,p] @ O4[p,(fixed,cd)], producing [T, T*D].
++        acc = tl.zeros((T, T*D), tl.float32)
++        valid = (fixed < N) & (cd < N*N)
++        offsets = start + fixed * FIX + cd
++        for j in tl.static_range(0, N - N % K, K):
++            p = j + tl.arange(0, K)
++            w = tl.load(W + row[:, None] * N + p[None, :], row[:, None] < N, 0.)
++            x = tl.load(O4 + p[:, None] * ROW + offsets[None, :], valid[None, :], 0.)
++            acc = tl.dot(w, x, acc, input_precision="ieee")
++        if N % K == 1:
++            u = tl.load(W + row * N + N - 1, row < N, 0.)
++            v = tl.load(O4 + (N - 1) * ROW + offsets, valid, 0.)
++            acc = tl.fma(tl.broadcast_to(u[:, None], (T, T*D)),
++                         tl.broadcast_to(v[None, :], (T, T*D)), acc)
++        return acc
++
++    @triton.jit
++    def _t67_kernel(O4, WT, W, OUT, NO, N: tl.constexpr, T: tl.constexpr,
++                    D: tl.constexpr, K: tl.constexpr, IDX: tl.constexpr,
++                    MASK: tl.constexpr, ORDER: tl.constexpr):
++        # Independent T x T x D output tile. Contract [b,(a,cd)] and
++        # [a,(b,cd)] without materializing a partial D4 in global memory.
++        if ORDER:
++            q = tl.program_id(0)
++            block = tl.program_id(1)
++        else:
++            q = tl.program_id(1)
++            block = tl.program_id(0)
++        ao = (q // tl.cdiv(N,T)) * T
++        bo = (q % tl.cdiv(N,T)) * T
++        lane = tl.arange(0, T*D)
++        a = ao + tl.arange(0, T)
++        b = bo + tl.arange(0, T)
++        aa = ao + lane // D
++        bb = bo + lane // D
++        cd = block * D + lane % D
++        start = tl.program_id(2) * (N*N*N*N)
++        neg = _t67_dot(O4, WT, b, aa, cd, start, N, T, D, N*N*N, N*N, K)
++        pos = _t67_dot(O4, W, a, bb, cd, start, N, T, D, N*N, N*N*N, K)
++        minus = tl.reshape(tl.permute(tl.reshape(neg, (T,T,D)), (1,0,2)), (T,T*D))
++        offsets = a[:, None] * (N*N*N) + (bb * (N*N) + cd)[None, :]
++        valid = (a[:, None] < N) & ((bb < N) & (cd < N*N))[None, :]
++        ptr = OUT + start + offsets
++        old = tl.load(ptr, valid, 0.)
++        value = (old - minus) + pos
++        if MASK:
++            if IDX:
++                keep = (a[:, None] != (cd // N)[None, :]) & (bb != cd % N)[None, :]
++                value *= keep.to(tl.float32)
++            else:
++                value *= tl.load(NO + offsets, valid, 0.)
++        tl.store(ptr, value, valid)
+ else:  # pragma: no cover - exercised on CPU-only hosts
+     _mode_contract_kernel = None
+ 
+@@ -199,7 +256,23 @@
+     return _mode_contracts_launch(o4, eta2, out, no, apply_mask)
+ 
+ 
++def _t67_launch(o4, weight, out, no, t, d, k, warps, idx, order, mask=True):
++    batch, n = o4.shape[:2]
++    cd, pairs = triton.cdiv(n*n, d), triton.cdiv(n,t)**2
++    grid = (pairs, cd, batch) if order else (cd, pairs, batch)
++    assert n % k in (0, 1) and n <= 64
++    return _t67_kernel[grid](o4, weight.T.contiguous(), weight, out, no,
++                             n, t, d, k, idx, mask, order, num_warps=warps)
++
++
+ def _mode_contracts_launch(o4, eta2, out, no, apply_mask):
++    mode = os.getenv('QDS_T67', '')
++    if (mode and eta2.shape[0] in (49, 64) and o4.numel() < 2**31
++            and not torch.backends.cuda.matmul.allow_tf32 and not torch.is_autocast_enabled()):
++        t, d, k, warps, idx, order = map(int, mode.split('x'))
++        if not idx or (not no.is_inference() and getattr(no, '_qds_no', None) == (eta2.shape[0], no._version)):
++            _t67_launch(o4, eta2, out, no, t, d, k, warps, idx, order, apply_mask)
++            return out
+     weight_t = eta2.t().contiguous()
+     n = eta2.shape[0]
+     block_cd = _env_int(_CD_ENV, DEFAULT_BLOCK_CD)

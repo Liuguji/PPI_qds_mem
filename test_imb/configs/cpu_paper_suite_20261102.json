@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "suite_id": "cpu_paper_suite_20261102",
+  "enabled_groups": ["A", "D", "E", "C"],
+  "excluded_groups": ["B", "F", "G"],
+  "defaults": {
+    "dim": 2,
+    "J": 1.0,
+    "delta": 0.1,
+    "seed": 42,
+    "t_val": 10.0,
+    "cutoff": 0.001,
+    "h_rtol": 0.000001,
+    "h_atol": 0.000001,
+    "o_rtol": 0.000001,
+    "o_atol": 0.000001,
+    "physical_cores": 64,
+    "extension_step": 0.1,
+    "grid": {"points": 10000, "log10_min": -3.0, "log10_max": 3.0, "initial_zero": true},
+    "memory_fraction": 0.7,
+    "memory_max_gib": 350,
+    "trajectory_block_points": 128,
+    "sample_interval_s": 0.5,
+    "progress_interval_s": 2.0,
+    "minimum_free_disk_gib": 20,
+    "wall_timeout_s": null,
+    "max_steps": null,
+    "max_flow_time": null,
+    "continue_on_error": true,
+    "large_n_threshold": 25,
+    "large_n_site_count": 10,
+    "repeat_count": 1,
+    "solver": "jax_odeint_dopri5",
+    "backend": "jax_cpu",
+    "h_dtype": "float32",
+    "operator_h_mode": "fixed_left_endpoint",
+    "convergence_criterion": "H2_offdiag_max <= cutoff",
+    "optimizations": {"checkpoint": false, "compression": false, "parallel_sites": false, "pipeline": false}
+  },
+  "history": {
+    "strict": true,
+    "backup_glob": "backups/lab_experiments_*/server/root",
+    "source_files": [
+      "code/core/cpu_baseline.py",
+      "code/core/dynamics_exact.py",
+      "code/core/diag_routines/spinless_fermion copy.py",
+      "code/models/models.py",
+      "test_imb/scripts/run_cpu_baseline.py"
+    ]
+  },
+  "A": {"n_values": [4, 9, 16, 25, 36, 49], "dis_type": "linear", "d": 1.0, "reuse_only": true},
+  "D": {
+    "n_values": [4, 9],
+    "models": [{"dis_type": "linear", "d": 1.0}, {"dis_type": "random", "d": 1.0}],
+    "delta_values": [0.0, 0.05, 0.1, 0.2],
+    "time_values": [0.0, 0.1, 1.0, 5.0, 10.0]
+  },
+  "E": {
+    "n_values": [4, 9],
+    "models": [{"dis_type": "linear", "d": 1.0}, {"dis_type": "random", "d": 1.0}],
+    "tolerance_values": [0.0001, 0.00001, 0.000001],
+    "grid_refinements": [0, 1, 2],
+    "cutoff_values": [0.01, 0.001, 0.0001],
+    "common_endpoint_policy": "base_used_grid",
+    "return_operators": true
+  },
+  "C": {
+    "small_n_values": [4, 9],
+    "small_d_values": [1.0, 4.0, 8.0],
+    "small_seeds": [17, 42, 2026],
+    "large_n_values": [16, 25],
+    "large_d_values": [4.0, 8.0],
+    "large_seeds": [42],
+    "difficult_last": [{"n": 16, "d": 1.0, "seed": 42}],
+    "until_converged": true,
+    "max_steps": null,
+    "max_flow_time": null,
+    "wall_timeout_s": null
+  }
+}

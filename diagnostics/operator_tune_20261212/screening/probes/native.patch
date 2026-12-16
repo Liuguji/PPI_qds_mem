@@ -1,0 +1,136 @@
+--- a/flow_imb_optimized/kernels/fused45.py
++++ b/flow_imb_optimized/kernels/fused45.py
+@@ -1,4 +1,4 @@
+-"""FP32 t4/t5 commutator for contiguous n=49 operator slabs."""
++"""FP32 mode products on the two innermost axes for contiguous n=49 operator slabs."""
+ import ctypes
+ import os
+ from pathlib import Path
+@@ -18,17 +18,28 @@
+ _SOURCE = r"""
+ #include <cuda_runtime.h>
+ 
++template<bool HEAD>
+ __global__ void commutator(const float *__restrict__ x, const float *__restrict__ w,
+-                           float *__restrict__ dst) {
++                           const float *__restrict__ t2, float *__restrict__ dst) {
+     constexpr int N = 49, NN = N*N;
+     int tid = threadIdx.x, tx = tid%8, ty = tid/8, base = blockIdx.x * NN;
++    int site = blockIdx.x / NN, ab = blockIdx.x % NN;
++    // t2 from einsum is laid out as (site,b,a,c,d).
++    int swap = ((ab%N)*N + ab/N - ab)*NN;
++    auto start = [&](int p, float prod) {
++        return HEAD ? prod : __fsub_rn(dst[p],prod);
++    };
++    auto finish = [&](int p, float left, float prod) {
++        return HEAD ? __fadd_rn(__fsub_rn(left,prod), t2[p+swap])
++                    : __fadd_rn(left,prod);
++    };
+     __shared__ float m[NN], e[NN];
+     #pragma unroll
+     for (int j=0; j<NN; j+=64) {
+         int k = j+tid;
+         if (k<NN) {
+-            m[k] = x[base+k];
+-            e[k] = w[k];
++            m[k] = x[(HEAD ? ab*NN : base)+k];
++            e[k] = w[(HEAD ? site*NN : 0)+k];
+         }
+     }
+     __syncthreads();
+@@ -61,26 +72,27 @@
+             #pragma unroll
+             for (int j=0; j<6; ++j) {
+                 int p = base+(ty+i*8)*N+tx+j*8;
+-                if (pass==0) val[i][j] = __fsub_rn(dst[p],acc[i][j]);
+-                else dst[p] = __fadd_rn(val[i][j],acc[i][j]);
++                if (pass==0) val[i][j] = start(p,acc[i][j]);
++                else dst[p] = finish(p,val[i][j],acc[i][j]);
+             }
+         }
+         if (tid<N) {
+             int r = base+(N-1)*N+tid, c = base+tid*N+(N-1);
+             if (pass==0) {
+-                last_r = __fsub_rn(dst[r],row);
+-                if (tid<N-1) last_c = __fsub_rn(dst[c],col);
++                last_r = start(r,row);
++                if (tid<N-1) last_c = start(c,col);
+             } else {
+-                dst[r] = __fadd_rn(last_r,row);
+-                if (tid<N-1) dst[c] = __fadd_rn(last_c,col);
++                dst[r] = finish(r,last_r,row);
++                if (tid<N-1) dst[c] = finish(c,last_c,col);
+             }
+         }
+     }
+ }
+ 
+ extern "C" int run(int slabs, const float *x, const float *w,
+-                   float *dst, cudaStream_t stream) {
+-    commutator<<<slabs,64,0,stream>>>(x,w,dst);
++                   const float *t2, float *dst, cudaStream_t stream) {
++    if (t2) commutator<true><<<slabs,64,0,stream>>>(x,w,t2,dst);
++    else commutator<false><<<slabs,64,0,stream>>>(x,w,nullptr,dst);
+     return (int)cudaGetLastError();
+ }
+ """
+@@ -106,7 +118,7 @@
+                         '-Xcompiler=-fPIC', '--shared', 'kernel.cu', '-o', 'kernel.so'],
+                        cwd=tmp, check=True, capture_output=True, timeout=90)
+         run = ctypes.CDLL(str(path / 'kernel.so')).run
+-        run.argtypes = [ctypes.c_int] + [ctypes.c_void_p]*4
++        run.argtypes = [ctypes.c_int] + [ctypes.c_void_p]*5
+         run.restype = ctypes.c_int
+         return run
+ 
+@@ -153,7 +165,7 @@
+             _failed.add(device)
+             return False
+         try:
+-            code = run(dst.numel()//(49*49), o4.data_ptr(), eta2.data_ptr(),
++            code = run(dst.numel()//(49*49), o4.data_ptr(), eta2.data_ptr(), None,
+                        dst.data_ptr(), torch.cuda.current_stream().cuda_stream)
+             if code:
+                 raise RuntimeError(f'fused45 launch failed with CUDA error {code}')
+@@ -162,3 +174,28 @@
+             raise
+     _used.add(key)
+     return True
++
++
++def try_head(dst, eta4, o2):
++    # Called only after the n=49 fused head layout and FP32 checks.
++    device = dst.device
++    if (sys.platform != 'linux' or os.environ.get('QDS_DISABLE_NATIVE_HEAD')
++            or device in _failed or torch.is_grad_enabled() or torch.is_autocast_enabled()
++            or any(x.is_neg() for x in (dst, eta4, o2))):
++        return False
++    with torch.cuda.device(device):
++        if torch.cuda.is_current_stream_capturing():
++            return False
++        run = _runner(torch.cuda.get_device_capability(device))
++        if run is None:
++            _failed.add(device)
++            return False
++        t2 = torch.einsum('sbf,abcd->safcd', o2, eta4)
++        if not t2.permute(0, 2, 1, 3, 4).is_contiguous():
++            return False
++        code = run(dst.numel()//(49*49), eta4.data_ptr(), o2.data_ptr(), t2.data_ptr(),
++                   dst.data_ptr(), torch.cuda.current_stream().cuda_stream)
++        if code:
++            _failed.add(device)
++            return False
++    return True
+--- a/flow_imb_optimized/kernels/head_middle.py
++++ b/flow_imb_optimized/kernels/head_middle.py
+@@ -69,6 +69,10 @@
+     """Write t0-t1+t2 after available_for. On failure the caller must reset dst."""
+     key = (dst.device.index, dst.shape[0])
+     try:
++        from . import fused45
++        if fused45.try_head(dst, eta4, o2):
++            _used.add(key)
++            return True
+         # Reversing the operands changes the BLAS output strides. Read both
+         # layouts directly, in the same operation order as two eager updates.
+         # One tall GEMM in place of the batch of narrow products. Consume

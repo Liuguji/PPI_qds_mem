@@ -1,0 +1,11 @@
+--- a/flow_imb_optimized/pipeline.py
++++ b/flow_imb_optimized/pipeline.py
+@@ -924,6 +924,8 @@
+                 elapsed_s=time.perf_counter() - started))
+     del forward_operator_states
+     if optimization_settings.release_forward_state:
++        H2, H4 = H2.clone(), H4.clone()
++        owner_h2 = owner_h4 = None
+         del forward_states, forward_rhs
+ 
+     # 【阶段 5：反向计划与资源限额】CPU 保存少量 H，GPU 按需重建局部稠密轨迹。

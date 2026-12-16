@@ -1,0 +1,3 @@
+-r requirements.txt
+# 独立 float64 ODE 参考，仅 GPU 数值验证需要。
+scipy

@@ -1,0 +1,908 @@
+--- a/flow_imb_optimized/eta_pipeline.py
++++ b/flow_imb_optimized/eta_pipeline.py
+@@ -1,10 +1,13 @@
+ """Bounded RK-stage broadcast from reconstructed H to resident O shards."""
+ from collections import deque
++import os
+ import queue
+ import time
+ 
+ import torch
+ 
++from . import h_stage_graph
++from .kernels.eta_widths import SHARD_WIDTHS
+ from .stage_eta import ReplayWorkspace, produce_eta_interval, replay_eta_packet
+ 
+ 
+@@ -28,6 +31,8 @@
+ 
+     def __init__(self, devices, operator_streams, receive_streams, send_stream, masks,
+                  options, rtol, atol, check_finite, stop):
++        self.h_graph = h_stage_graph.for_phase('reverse')
++        self.pack_components = os.getenv('QDS_ETA_PACK_O') == '1'
+         self.devices = devices
+         self.operator_streams = operator_streams
+         self.receive_streams = receive_streams
+@@ -97,7 +102,8 @@
+                 decisions.append([])
+                 self.first_step, count = produce_eta_interval(
+                     anchor, self.masks[0], times[local + 1] - times[local], self.first_step,
+-                    rtol=self.rtol, atol=self.atol, optimizations=self.options, emit=emit)
++                    rtol=self.rtol, atol=self.atol, optimizations=self.options, emit=emit,
++                    _h_graph=self.h_graph)
+                 h_counts.append(count)
+         for inbox in inboxes:
+             inbox.put(None)
+@@ -129,7 +135,12 @@
+             compute_start.record(stream)
+             # Only the endpoint and scratch storage survive across packets.
+             # Each reverse packet re-evaluates row zero from its own H anchor.
+-            workspace = ReplayWorkspace()
++            pack = False
++            if self.pack_components:
++                first = operator_states[rank][0]
++                pack = (first.is_cuda and first.dtype == torch.float32 and first.shape[1:] == (49, 49)
++                        and first.shape[0] in SHARD_WIDTHS)
++            workspace = ReplayWorkspace(pack_components=pack)
+             while True:
+                 packet = _receive(inbox, self.stop)
+                 if packet is None:
+@@ -164,3 +175,4 @@
+     def close(self):
+         self.producer.synchronize()
+         self.pending.clear()
++        self.h_graph = None
+--- a/flow_imb_optimized/forward_eta.py
++++ b/flow_imb_optimized/forward_eta.py
+@@ -4,6 +4,7 @@
+ 
+ import torch
+ 
++from . import h_stage_graph
+ from .stage_eta import ForwardReplayWorkspace, produce_forward_eta_interval, replay_forward_eta_packet
+ 
+ 
+@@ -24,6 +25,7 @@
+ 
+     def __init__(self, devices, owner_rank, masks, states, *, optimizations, rtol, atol,
+                  check_finite):
++        self.h_graph = h_stage_graph.for_phase('forward')
+         self.devices = devices
+         self.owner = owner_rank
+         self.masks = masks
+@@ -124,7 +126,7 @@
+             self.metrics['derivative_cache_hits'] += int(self.history is not None)
+             endpoint, self.history, count = produce_forward_eta_interval(
+                 h, self.masks[self.owner], delta, self.history, rtol=self.rtol, atol=self.atol,
+-                optimizations=self.options, emit=self._emit)
++                optimizations=self.options, emit=self._emit, _h_graph=self.h_graph)
+             self.states[self.owner][:2] = endpoint
+             self.metrics['intervals'] += 1
+             self.metrics['h_rhs_nfe'] += count
+@@ -168,6 +170,7 @@
+                 stream.synchronize()
+             self.pending.clear()
+             self.history = None
++            self.h_graph = None
+             self.o_fsal.clear()
+             self.replay_workspaces.clear()
+             self.o_error = None
+--- /dev/null
++++ b/flow_imb_optimized/h_stage_graph.py
+@@ -0,0 +1,125 @@
++"""Optional six-stage CUDA graph owned by one eta producer and its CUDA stream."""
++import os
++import threading
++from types import SimpleNamespace
++import warnings
++
++import torch
++
++from . import ode_lowmem as ode
++
++
++# Process diagnostics contain only integer counters. Graphs and input addresses
++# live on the owning broadcast instance and are never shared between solves.
++_lock = threading.Lock()
++_counts = {phase: dict(captures=0, replays=0, fallbacks=0) for phase in ('forward', 'reverse')}
++
++
++def reset_stats():
++    with _lock:
++        for counts in _counts.values():
++            counts.update(captures=0, replays=0, fallbacks=0)
++
++
++def stats():
++    with _lock:
++        return {name: values.copy() for name, values in _counts.items()}
++
++
++def for_phase(phase):
++    mode = os.getenv('QDS_ETA_H_GRAPH', '').strip().lower()
++    if phase in _counts and mode in (phase, 'both', 'all'):
++        return HStageGraph(phase)
++    return None
++
++
++class HStageGraph:
++    """Replay only the trial. The controller still handles error, FSAL and retries."""
++
++    def __init__(self, phase):
++        self.phase = phase
++        self.seen = 0
++        self.disabled = False
++        self.graph = None
++
++    def _capture(self, rhs, flat, f0, zero, dt, table, config, weights, shapes):
++        self.state = torch.empty_like(flat)
++        self.derivative = torch.empty_like(flat)
++        self.step = torch.empty_like(dt)
++        self.weights = torch.empty_like(weights)
++        self.constants = zero, table, rhs.masks
++        # Capture against an isolated RHS so failed capture never adds stages
++        # to the real packet. No Python callbacks are executed during replay.
++        collector = type(rhs)(rhs.masks, None, 1, reverse=rhs.reverse)
++        collector.in_trial = True
++        func = SimpleNamespace(_forward_eta_controller=True,
++            _out_forward=ode._TupleRHSOut(collector, shapes),
++            _h_error_sizes=tuple(s.numel() for s in shapes),
++            _rk_stage_weights=self.weights.split((1, 2, 3, 4, 5, 6)))
++        capture = torch.cuda.Stream(device=flat.device)
++        capture.wait_stream(torch.cuda.current_stream(flat.device))
++        graph = torch.cuda.CUDAGraph()
++        with torch.cuda.stream(capture):
++            graph.capture_begin(capture_error_mode='thread_local')
++            try:
++                outputs = ode._rk_step(func, self.state, self.derivative, zero, self.step,
++                                       self.step, table, config)[:3]
++            finally:
++                graph.capture_end()
++        if collector.nfe != 6 or len(collector.etas) != 6:
++            raise RuntimeError('Expected six DOPRI5 stage generators')
++        self.outputs = outputs
++        self.etas = tuple(collector.etas)
++        self.graph = graph
++
++    def trial(self, rhs, flat, f0, zero, dt, table, config, weights, shapes):
++        if (self.disabled or not flat.is_cuda or torch.version.hip is not None
++                or shapes[0][0] < 49 or config.six_column_k
++                or rhs.reverse != (self.phase == 'reverse') or not rhs.in_trial
++                or len(rhs.etas) != 1 or rhs.flags or torch.cuda.is_current_stream_capturing()
++                or any(mask.is_inference() for mask in rhs.masks)):
++            return None
++        stream = torch.cuda.current_stream(flat.device)
++        key = (flat.device, stream.cuda_stream, shapes, config,
++               tuple((id(m), m.data_ptr(), m._version) for m in rhs.masks))
++        if self.seen and self.key != key:
++            return None
++        self.key = key
++        self.seen += 1
++        if self.seen <= 3:  # eager warmup for JIT and library handles
++            return None
++        if self.graph is None:
++            try:
++                if torch.cuda.mem_get_info(flat.device)[0] < 40 * flat.nbytes + 64 * 1024**2:
++                    raise torch.cuda.OutOfMemoryError('insufficient headroom for H graph')
++                self._capture(rhs, flat, f0, zero, dt, table, config, weights, shapes)
++            except RuntimeError as exc:
++                msg = str(exc).lower()
++                if not (isinstance(exc, torch.cuda.OutOfMemoryError) or 'capture' in msg
++                        or 'not supported' in msg or 'not_supported' in msg):
++                    raise
++                self.disabled = True
++                self.state = self.derivative = self.step = self.weights = self.constants = None
++                with _lock:
++                    _counts[self.phase]['fallbacks'] += 1
++                warnings.warn(f'{self.phase} H graph unavailable, using eager stages: {exc}', RuntimeWarning)
++                return None
++            with _lock:
++                _counts[self.phase]['captures'] += 1
++        self.state.copy_(flat)
++        self.derivative.copy_(f0)
++        self.step.copy_(dt)
++        self.weights.copy_(weights)
++        self.graph.replay()
++        with _lock:
++            _counts[self.phase]['replays'] += 1
++        # flush() stacks the stages into a fresh packet on this same stream.
++        # Only the final forward eta survives as FSAL. Checkpoints and caller
++        # histories also require independent H endpoints and derivatives.
++        rhs.etas.extend(self.etas)
++        rhs.nfe += 6
++        y1, f1, error = self.outputs
++        if not rhs.reverse:
++            rhs.etas[-1] = tuple(v.clone() for v in self.etas[-1])
++            y1, f1 = y1.clone(), f1.clone()
++        return y1, f1, error
+--- /dev/null
++++ b/flow_imb_optimized/kernels/eta_widths.py
+@@ -0,0 +1,4 @@
++"""Validated n=49 batches for head assembly and grouped T7, including packed replay."""
++
++SHARD_WIDTHS = (10, 11, 12, 13, 14, 49)
++KERNEL_WIDTHS = SHARD_WIDTHS + tuple(2 * b for b in SHARD_WIDTHS)
+--- a/flow_imb_optimized/kernels/head_middle.py
++++ b/flow_imb_optimized/kernels/head_middle.py
+@@ -2,6 +2,8 @@
+ import os
+ 
+ import torch
++
++from .eta_widths import KERNEL_WIDTHS
+ 
+ try:
+     import triton
+@@ -36,7 +38,7 @@
+ def available_for(dst, eta4, o2):
+     if not enabled() or triton is None or not dst.is_cuda or torch.version.hip is not None:
+         return False
+-    return (dst.ndim == 5 and dst.shape[0] in (11, 12, 13, 49) and dst.shape[1:] == (49,) * 4
++    return (dst.ndim == 5 and dst.shape[0] in KERNEL_WIDTHS and dst.shape[1:] == (49,) * 4
+             and eta4.shape == dst.shape[1:] and o2.shape == (dst.shape[0], 49, 49)
+             and dst.device == eta4.device == o2.device
+             and dst.dtype == eta4.dtype == o2.dtype == torch.float32
+--- a/flow_imb_optimized/kernels/native_head.py
++++ b/flow_imb_optimized/kernels/native_head.py
+@@ -9,6 +9,8 @@
+ import threading
+ 
+ import torch
++
++from .eta_widths import KERNEL_WIDTHS
+ 
+ 
+ # One CTA owns a 49 x 49 slab. The 8 x 8 threads each compute a 6 x 6
+@@ -132,7 +134,7 @@
+     """After head_middle.available_for, overwrite dst or let the caller rebuild it."""
+     device = dst.device
+     if (sys.platform != 'linux' or not dst.is_cuda or os.environ.get('QDS_DISABLE_NATIVE_HEAD')
+-            or dst.ndim != 5 or dst.shape[1:] != (49,)*4 or dst.shape[0] not in (11, 12, 13, 49)
++            or dst.ndim != 5 or dst.shape[1:] != (49,)*4 or dst.shape[0] not in KERNEL_WIDTHS
+             or eta4.shape != dst.shape[1:] or o2.shape != (dst.shape[0], 49, 49)
+             or not all(t.device == device and t.dtype == torch.float32 and t.is_contiguous()
+                        for t in (dst, eta4, o2))
+--- a/flow_imb_optimized/kernels/triton_tail.py
++++ b/flow_imb_optimized/kernels/triton_tail.py
+@@ -23,6 +23,8 @@
+ import os
+ 
+ import torch
++
++from .eta_widths import KERNEL_WIDTHS
+ 
+ try:  # Triton ships with the CUDA wheels; keep the CPU path importable.
+     import triton
+@@ -238,7 +240,7 @@
+ 
+ def _use_grouped_t7(o4, no, apply_mask, block_cd, num_warps):
+     batch, n = o4.shape[:2]
+-    return (((n == 49 and batch in (11, 12, 13, 49)) or (n == 64 and batch == 16))
++    return (((n == 49 and batch in KERNEL_WIDTHS) or (n == 64 and batch == 16))
+             and apply_mask and no.numel() == n**4
+             and block_cd == 64 and num_warps == 4
+             and not torch.backends.cuda.matmul.allow_tf32
+--- a/flow_imb_optimized/stage_eta.py
++++ b/flow_imb_optimized/stage_eta.py
+@@ -84,7 +84,7 @@
+ 
+ @torch.no_grad()
+ def produce_eta_interval(h, masks, delta, first_step, *, rtol, atol, optimizations,
+-                         emit, max_attempts=3):
++                         emit, max_attempts=3, _h_graph=None):
+     """Solve the re-anchored inverse H interval and emit bounded stage packets.
+ 
+     ``emit((eta2, eta4, weights), flags, final)`` executes on the caller's
+@@ -93,6 +93,7 @@
+     returned device tensor ``last_dt`` seeds the next outer interval (fresh H).
+     """
+     rhs = _StageEtaRHS(masks, emit, max_attempts)
++    rhs.graph = _h_graph
+     _, metadata = _solve_eta_h(rhs, h, delta, first_step, rtol, atol, optimizations)
+     return metadata['last_dt'], rhs.nfe
+ 
+@@ -105,10 +106,11 @@
+ 
+ @torch.no_grad()
+ def produce_forward_eta_interval(h, masks, delta, history, *, rtol, atol, optimizations,
+-                                 emit, max_attempts=1):
++                                 emit, max_attempts=1, _h_graph=None):
+     """Continue H and FSAL on its owner; each shard consumes the same decisions."""
+     rhs = _StageEtaRHS(masks, emit, max_attempts, reverse=False,
+                        initial_eta=None if history is None else history.eta)
++    rhs.graph = _h_graph
+     endpoint, meta = _solve_eta_h(rhs, h, delta, None if history is None else history.last_dt,
+         rtol, atol, optimizations, initial_f0=None if history is None else history.f1)
+     return endpoint, ForwardEtaHistory(meta['last_dt'], meta['accepted_f1'], rhs.fsal_eta), rhs.nfe
+@@ -157,11 +159,18 @@
+     # The H step and its O replay use identical FP32 DOPRI5 weights.
+     # Scale the contiguous tableau once, then share all six views.
+     dt_state = dt.to(flat.dtype)
+-    func._rk_stage_weights = (beta * dt_state).split((1, 2, 3, 4, 5, 6))
++    weights = beta * dt_state
++    func._rk_stage_weights = weights.split((1, 2, 3, 4, 5, 6))
+     if record_stages:
+         rhs.begin_trial(dt_state, table.beta, scaled=func._rk_stage_weights)
+-    y1, f1, error, stages = ode._rk_step(func, flat, initial_f0, zero, dt, dt, table, config)
+-    del stages
++    graph = getattr(rhs, 'graph', None) if record_stages else None
++    proposal = (graph.trial(rhs, flat, initial_f0, zero, dt, table, config, weights, shapes)
++                if graph is not None else None)
++    if proposal is None:
++        y1, f1, error, stages = ode._rk_step(func, flat, initial_f0, zero, dt, dt, table, config)
++        del stages
++    else:
++        y1, f1, error = proposal
+     ratio = ode._hamiltonian_error_ratio(error, rt, at, flat, y1, norm)
+     # Reuse the host value needed for the accept decision for both scalar
+     # branches of torchdiffeq 0.2.5's fifth-order step size update. Keep the
+@@ -270,6 +279,23 @@
+     """
+     if len(operators) != 4:
+         raise ValueError('Inverse stage-eta replay requires both real and imaginary O2/O4')
++    if _workspace is not None and _workspace.pack_components:
++        # Both components use the same real linear operator and RK weights.
++        # Store [real2, imag2, real4, imag4] once per segment. Subsequent
++        # packets and the caller's four output components only need views.
++        r2, r4, i2, i4 = operators
++        width = r2.shape[0]
++        if r2.shape != i2.shape or r4.shape != i4.shape or width != r4.shape[0]:
++            raise ValueError('Mismatched operator shapes for packed replay')
++        if _workspace.endpoint is None:
++            _workspace.initialize((r2, i2, r4, i4))
++        shapes = ((2*width, *r2.shape[1:]), (2*width, *r4.shape[1:]))
++        packed = ode._TupleRHSOut._flat_views(_workspace.endpoint, shapes)
++        (end2, end4), calls, _ = _replay(packed, payload, flags, no, optimizations, None,
++                                          forward=False, workspace=_workspace)
++        real2, imag2 = end2.split(width)
++        real4, imag4 = end4.split(width)
++        return (real2, real4, imag2, imag4), calls
+     endpoint, calls, _ = _replay(operators, payload, flags, no, optimizations, None,
+                                  forward=False, workspace=_workspace)
+     return endpoint, calls
+@@ -277,9 +303,14 @@
+ 
+ class ReplayWorkspace:
+     """Private to one fixed shard on its single ordered consumer stream."""
+-    def __init__(self):
++    def __init__(self, *, pack_components=False):
++        self.pack_components = pack_components
+         self.endpoint = None
+         self.stages = None
++
++    def initialize(self, operators):
++        self.endpoint = torch.cat([x.reshape(-1) for x in operators])
++        self.stages = self.endpoint.new_empty((6, self.endpoint.numel()))
+ 
+ 
+ # Preserve the original forward-only import for existing callers.
+@@ -314,8 +345,7 @@
+     else:
+         # The previous endpoint already backs the component views in the shard.
+         if workspace.endpoint is None:
+-            workspace.endpoint = torch.cat([x.reshape(-1) for x in operators])
+-            workspace.stages = workspace.endpoint.new_empty((6, workspace.endpoint.numel()))
++            workspace.initialize(operators)
+         current = workspace.endpoint
+         k = workspace.stages
+     if initial_f0 is None:
+--- /dev/null
++++ b/flow_imb_optimized/tests/_eta_widths.py
+@@ -0,0 +1,19 @@
++"""n=49 operator shapes shared by the reverse replay and CUDA kernel tests."""
++import unittest
++
++import torch
++
++
++# Keep the expected widths independent of the production dispatch table.
++SHARD_WIDTHS = (10, 11, 12, 13, 14, 49)
++KERNEL_WIDTHS = tuple(sorted(SHARD_WIDTHS + tuple(2 * b for b in SHARD_WIDTHS)))
++
++
++def require_cuda_memory(n, width, slabs):
++    """Skip only this shape if its live FP32 O4 slabs and 1 GiB margin won't fit."""
++    required = slabs * width * n**4 * 4 + 2**30
++    if torch.cuda.mem_get_info()[0] < required:
++        # Earlier widths may have left large, differently sized cached blocks.
++        torch.cuda.empty_cache()
++        if torch.cuda.mem_get_info()[0] < required:
++            raise unittest.SkipTest(f'n={n}, width={width} needs {required / 2**30:.1f} GiB free')
+--- a/flow_imb_optimized/tests/test_eta_pipeline.py
++++ b/flow_imb_optimized/tests/test_eta_pipeline.py
+@@ -1,6 +1,7 @@
+ """Reverse packet ordering, real completion credits and the H anchor boundary."""
+ from concurrent.futures import ThreadPoolExecutor
+ from contextlib import nullcontext
++import os
+ import queue
+ import threading
+ import unittest
+@@ -9,6 +10,7 @@
+ import torch
+ 
+ from flow_imb_optimized.eta_pipeline import ReverseEtaBroadcast
++from flow_imb_optimized.tests._eta_widths import SHARD_WIDTHS
+ 
+ 
+ class _Event:
+@@ -37,6 +39,46 @@
+ 
+ 
+ class EtaPipelineTests(unittest.TestCase):
++    def test_component_packing_is_opt_in_for_supported_cuda_shards_only(self):
++        stream = _Stream()
++        device = torch.device('cuda:0')
++
++        def check(enabled, b, n=49, dtype=torch.float32, cuda=True, setting='1'):
++            with self.subTest(b=b, n=n, dtype=dtype, cuda=cuda, setting=setting), \
++                    patch.dict(os.environ), patch('flow_imb_optimized.eta_pipeline.replay_eta_packet') as replay:
++                if setting is None:
++                    os.environ.pop('QDS_ETA_PACK_O', None)
++                else:
++                    os.environ['QDS_ETA_PACK_O'] = setting
++                runner = ReverseEtaBroadcast([device], [stream], [stream], stream, [(None, None)],
++                                             None, 1e-6, 1e-6, False, threading.Event())
++                ops = (Mock(is_cuda=cuda, dtype=dtype, shape=(b, n, n)), Mock()) * 2
++                replay.return_value = (ops, 6)
++                inbox = queue.Queue()
++                for final in (False, True):
++                    inbox.put(((Mock(),) * 3, _Event(), (final,), final, queue.Queue()))
++                inbox.put(None)
++                record = runner.consume_segment(0, inbox, _Event(), [ops], range(b), 0.)[6]
++                runner.close()
++                first, second = (call.kwargs['_workspace'] for call in replay.call_args_list)
++                self.assertIs(first, second)
++                self.assertIs(first.pack_components, enabled)
++                self.assertEqual(record['eta_o_nfe_by_interval'], [12])
++                self.assertEqual(runner.metrics['o_rhs_nfe_by_rank'], [12])
++
++        with patch('torch.cuda.Stream', return_value=stream), patch('torch.cuda.Event', _Event), \
++                patch('torch.cuda.device', return_value=nullcontext()), \
++                patch('torch.cuda.stream', return_value=nullcontext()):
++            for b in SHARD_WIDTHS:
++                check(True, b)
++            for b in (9, 15, 20, 48, 50):
++                check(False, b)
++            check(False, 12, n=64)
++            check(False, 12, dtype=torch.float64)
++            check(False, 12, cuda=False)
++            check(False, 12, setting=None)
++            check(False, 12, setting='0')
++
+     def test_recompute_overlap_requires_a_lighter_owner_and_two_slots(self):
+         from flow_imb_optimized.pipeline import _overlap_h_recompute
+         self.assertTrue(_overlap_h_recompute(True, 2, [11, 12, 13, 13]))
+--- a/flow_imb_optimized/tests/test_grouped_t7.py
++++ b/flow_imb_optimized/tests/test_grouped_t7.py
+@@ -5,6 +5,10 @@
+ import torch
+ 
+ from flow_imb_optimized.kernels import triton_tail as tt
++from flow_imb_optimized.tests._eta_widths import KERNEL_WIDTHS, require_cuda_memory
++
++
++T7_SHAPES = tuple((49, b) for b in KERNEL_WIDTHS) + ((64, 16),)
+ 
+ 
+ class GroupedT7Tests(unittest.TestCase):
+@@ -15,7 +19,7 @@
+ 
+     def test_dispatch_preserves_custom_masks_and_overrides(self):
+         with patch.object(tt, '_failed_grouped_t7', set()):
+-            for n, b in ((49, 11), (49, 12), (49, 13), (49, 49), (64, 16)):
++            for n, b in T7_SHAPES:
+                 x = torch.empty((b,) + (n,)*4, device='meta')
+                 no = torch.empty(n**4, device='meta')
+                 self.assertTrue(tt._use_grouped_t7(x, no, True, 64, 4))
+@@ -29,11 +33,13 @@
+     @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
+     @torch.no_grad()
+     def test_exact_with_arbitrary_dense_mask(self):
+-        if not tt.triton_available() or torch.cuda.mem_get_info()[0] < 5 * 2**30:
+-            self.skipTest('requires Triton and 5 GiB free GPU memory')
++        if not tt.triton_available():
++            self.skipTest('requires Triton')
+         gen = torch.Generator(device='cuda').manual_seed(1213)
+-        for n, b in ((49, 11), (49, 12), (49, 13), (49, 49), (64, 16)):
++        for n, b in T7_SHAPES:
+             with self.subTest(n=n, batch=b):
++                require_cuda_memory(n, b, slabs=3)  # input, reference and output
++
+                 def rand(size):
+                     return torch.randn(size, generator=gen, device='cuda', dtype=torch.float32)
+ 
+--- /dev/null
++++ b/flow_imb_optimized/tests/test_h_stage_graph.py
+@@ -0,0 +1,124 @@
++"""H stage graphs never own a solver's accept/reject decision or checkpoint."""
++import os
++from types import SimpleNamespace
++import unittest
++from unittest.mock import patch
++
++import torch
++
++from flow_imb_optimized import h_stage_graph as graphs, stage_eta
++from flow_imb_optimized.optimization import OptimizationOptions
++from flow_imb_optimized.torch_flow import _ex_helper_torch, _no_helper_torch
++
++
++class HStageGraphTests(unittest.TestCase):
++    def setUp(self):
++        graphs.reset_stats()
++        self.addCleanup(graphs.reset_stats)
++
++    def test_phase_and_solve_isolation(self):
++        for value, expected in (('', ()), ('forward', ('forward',)), ('reverse', ('reverse',)),
++                                ('both', ('forward', 'reverse')), ('all', ('forward', 'reverse'))):
++            with self.subTest(value=value), patch.dict(os.environ, QDS_ETA_H_GRAPH=value):
++                for phase in ('forward', 'reverse'):
++                    first = graphs.for_phase(phase)
++                    if phase in expected:
++                        self.assertIsNotNone(first)
++                        self.assertIsNot(first, graphs.for_phase(phase))
++                    else:
++                        self.assertIsNone(first)
++        record = graphs.stats()
++        record['forward']['replays'] += 1
++        self.assertEqual(graphs.stats()['forward']['replays'], 0)
++
++    def test_unavailable_capture_keeps_packet_and_does_not_retry(self):
++        device = torch.device('cpu')
++        masks = (torch.zeros(1), torch.ones(1))
++        rhs = stage_eta._StageEtaRHS(masks, None, 1, reverse=False, initial_eta=masks)
++        rhs.in_trial = True
++        flat = SimpleNamespace(device=device, is_cuda=True, nbytes=100)
++        args = (rhs, flat, None, None, None, None, OptimizationOptions(), None,
++                (torch.Size((49, 49)), torch.Size((49,)*4)))
++        graph = graphs.HStageGraph('forward')
++        with patch('torch.cuda.is_current_stream_capturing', return_value=False), \
++                patch('torch.cuda.current_stream', return_value=SimpleNamespace(cuda_stream=43)), \
++                patch('torch.cuda.mem_get_info', return_value=(2**33, 2**34)), \
++                patch.object(graph, '_capture', side_effect=RuntimeError('capture unsupported')) as attempt:
++            for _ in range(3):
++                self.assertIsNone(graph.trial(*args))
++            with self.assertWarns(RuntimeWarning):
++                self.assertIsNone(graph.trial(*args))
++            self.assertIsNone(graph.trial(*args))
++            self.assertEqual(attempt.call_count, 1)
++        self.assertEqual(rhs.nfe, 0)
++        self.assertEqual(rhs.etas, [masks])
++        self.assertEqual(graphs.stats()['forward']['fallbacks'], 1)
++
++    @torch.no_grad()
++    @unittest.skipUnless(torch.cuda.is_available() and torch.version.hip is None, 'CUDA required')
++    def test_real_packets_fsal_and_rejected_trial(self):
++        matmul = torch.backends.cuda.matmul
++        self.addCleanup(setattr, matmul, 'allow_tf32', matmul.allow_tf32)
++        matmul.allow_tf32 = False
++        device = torch.device('cuda', torch.cuda.current_device())
++        n = 49
++        rng = torch.Generator(device=device).manual_seed(122)
++        masks = _ex_helper_torch(n, device), _no_helper_torch(n, device)
++        h = (torch.randn(n, n, generator=rng, device=device) * .05,
++             torch.randn((n,)*4, generator=rng, device=device) * .0001)
++        opts = OptimizationOptions()
++
++        def run(reverse, graph, delta, scale, reject):
++            # Scale the current state so consecutive calls cannot reuse old inputs.
++            state = tuple(x * scale for x in h)
++            history = None
++            if not reverse:
++                state, history, _ = stage_eta.produce_forward_eta_interval(
++                    state, masks, .0001, None, rtol=1e-6, atol=1e-6, optimizations=opts,
++                    emit=lambda *a: None)
++            packets = []
++            def emit(payload, flags, final):
++                packets.append((payload, flags, final))
++
++            original = stage_eta.ode._hamiltonian_error_ratio
++            def check(*args):
++                nonlocal reject
++                ratio = original(*args)
++                if reject:
++                    reject = False
++                    return torch.full_like(ratio, 2.)
++                return ratio
++
++            with patch.object(stage_eta.ode, '_hamiltonian_error_ratio', check):
++                settings = dict(rtol=1e-6, atol=1e-6, optimizations=opts, emit=emit,
++                                _h_graph=graph, max_attempts=3)
++                if reverse:
++                    dt, nfe = stage_eta.produce_eta_interval(state, masks, delta, 1., **settings)
++                    result = (dt,)
++                else:
++                    endpoint, hist, nfe = stage_eta.produce_forward_eta_interval(
++                        state, masks, delta, history._replace(last_dt=1.), **settings)
++                    result = (*endpoint, hist.last_dt, hist.f1, *hist.eta)
++            return result, nfe, packets
++
++        for phase in ('forward', 'reverse'):
++            graph = graphs.HStageGraph(phase)
++            previous = None
++            for index in range(6):
++                reject = index == 4
++                args = (.0001*(1 + .1*index), 1 + .07*index, reject)
++                expected = run(phase=='reverse', None, *args)
++                actual = run(phase=='reverse', graph, *args)
++                self.assertEqual(actual[1], expected[1])
++                self.assertEqual(actual[2][0][1][0], not reject)
++                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
++                if previous is not None:
++                    for value, saved in previous:
++                        self.assertTrue(torch.equal(value, saved))
++                previous = [(x, x.clone()) for x in (*actual[0], *actual[2][0][0])]
++                del expected, actual
++            self.assertEqual(graphs.stats()[phase], dict(captures=1, replays=3, fallbacks=0))
++
++
++if __name__ == '__main__':
++    unittest.main()
+--- a/flow_imb_optimized/tests/test_head_middle.py
++++ b/flow_imb_optimized/tests/test_head_middle.py
+@@ -9,6 +9,7 @@
+ 
+ from flow_imb_optimized import rhs_kernels
+ from flow_imb_optimized.kernels import head_middle
++from flow_imb_optimized.tests._eta_widths import KERNEL_WIDTHS, require_cuda_memory
+ 
+ 
+ class HeadMiddleTests(unittest.TestCase):
+@@ -27,13 +28,13 @@
+                 patch.object(head_middle, '_failed', set()):
+             shape = (49,) * 4
+             eta4 = tensor(shape)
+-            for width in (10, 11, 12, 13, 14, 48, 49, 50):
++            for width in range(9, 100):
+                 out = tensor((width, *shape))
+                 o2 = tensor((width, 49, 49))
+                 os.environ['QDS_N49_FUSED_HEAD'] = '0'
+                 self.assertFalse(head_middle.available_for(out, eta4, o2))
+                 os.environ['QDS_N49_FUSED_HEAD'] = '1'
+-                self.assertEqual(head_middle.available_for(out, eta4, o2), 11 <= width <= 13 or width == 49)
++                self.assertEqual(head_middle.available_for(out, eta4, o2), width in KERNEL_WIDTHS)
+             out, o2 = tensor((11, *shape)), tensor((11, 49, 49))
+             for value in (out, eta4, o2):
+                 value.is_contiguous.return_value = False
+@@ -76,18 +77,18 @@
+         with patch.dict(os.environ), \
+                 patch.object(head_middle, '_used', set()), patch.object(head_middle, '_failed', set()):
+             eta4 = torch.randint(-2, 3, (n,) * 4, device='cuda', dtype=torch.float32)
+-            for width in (11, 12, 13, 49):
+-                if width == 49 and torch.cuda.mem_get_info()[0] < 6 * 2**30:
+-                    continue
+-                o2 = torch.randint(-2, 3, (width, n, n), device='cuda', dtype=torch.float32)
+-                os.environ['QDS_N49_FUSED_HEAD'] = '0'
+-                expected = rhs_kernels.head_terms(eta4, o2, width, n)
+-                os.environ['QDS_N49_FUSED_HEAD'] = '1'
+-                actual = torch.empty_like(expected)
+-                self.assertIs(rhs_kernels.head_terms(eta4, o2, width, n, out=actual), actual)
+-                self.assertTrue(torch.equal(actual, expected))
+-                self.assertIn((actual.device.index, width), head_middle.used_shapes())
+-                del actual, expected
++            for width in KERNEL_WIDTHS:
++                with self.subTest(width=width):
++                    require_cuda_memory(n, width, slabs=5)  # dst, reference and three products
++                    o2 = torch.randint(-2, 3, (width, n, n), device='cuda', dtype=torch.float32)
++                    os.environ['QDS_N49_FUSED_HEAD'] = '0'
++                    expected = rhs_kernels.head_terms(eta4, o2, width, n)
++                    os.environ['QDS_N49_FUSED_HEAD'] = '1'
++                    actual = torch.empty_like(expected)
++                    self.assertIs(rhs_kernels.head_terms(eta4, o2, width, n, out=actual), actual)
++                    self.assertTrue(torch.equal(actual, expected))
++                    self.assertIn((actual.device.index, width), head_middle.used_shapes())
++                    del actual, expected
+             self.assertEqual(head_middle.failed_shapes(), [])
+ 
+     @unittest.skipUnless(torch.cuda.is_available() and torch.version.hip is None and head_middle.triton is not None,
+@@ -102,19 +103,19 @@
+         with patch.dict(os.environ, {'QDS_N49_FUSED_HEAD': '1'}), \
+                 patch.object(head_middle, '_used', set()), patch.object(head_middle, '_failed', set()):
+             eta = torch.randn((n,) * 4, generator=gen, device='cuda', dtype=torch.float32)
+-            for width in (11, 12, 13, 49):
+-                if width == 49 and torch.cuda.mem_get_info()[0] < 6 * 2**30:
+-                    continue
+-                op = torch.randn((width, n, n), generator=gen, device='cuda', dtype=torch.float32)
+-                expected = eta.new_empty((width, n, n, n, n))
+-                t0 = expected.view(width, n**3, n)
+-                torch.baddbmm(t0, eta.view(n**3, n).expand(width, -1, -1), op, beta=0, out=t0)
+-                expected.sub_(torch.einsum('sec,abcd->sabed', op, eta))
+-                expected.add_(torch.einsum('sbf,abcd->safcd', op, eta))
+-                target = expected.view(width*n, n**3)
+-                torch.addmm(target, op.view(width*n,n), eta.view(n,n**3),
+-                            beta=1, alpha=-1, out=target)
+-                actual = rhs_kernels.head_terms(eta, op, width, n)
+-                self.assertIn((actual.device.index, width), head_middle.used_shapes())
+-                self.assertTrue(torch.equal(actual.view(torch.int32), expected.view(torch.int32)))
+-                del target, t0, expected, actual
++            for width in KERNEL_WIDTHS:
++                with self.subTest(width=width):
++                    require_cuda_memory(n, width, slabs=5)  # dst, reference and three products
++                    op = torch.randn((width, n, n), generator=gen, device='cuda', dtype=torch.float32)
++                    expected = eta.new_empty((width, n, n, n, n))
++                    t0 = expected.view(width, n**3, n)
++                    torch.baddbmm(t0, eta.view(n**3, n).expand(width, -1, -1), op, beta=0, out=t0)
++                    expected.sub_(torch.einsum('sec,abcd->sabed', op, eta))
++                    expected.add_(torch.einsum('sbf,abcd->safcd', op, eta))
++                    target = expected.view(width*n, n**3)
++                    torch.addmm(target, op.view(width*n,n), eta.view(n,n**3),
++                                beta=1, alpha=-1, out=target)
++                    actual = rhs_kernels.head_terms(eta, op, width, n)
++                    self.assertIn((actual.device.index, width), head_middle.used_shapes())
++                    self.assertTrue(torch.equal(actual.view(torch.int32), expected.view(torch.int32)))
++                    del target, t0, expected, actual
+--- a/flow_imb_optimized/tests/test_native_head.py
++++ b/flow_imb_optimized/tests/test_native_head.py
+@@ -4,15 +4,42 @@
+ import os
+ import shutil
+ import time
++from types import SimpleNamespace
+ import unittest
+ from unittest.mock import patch
+ 
+ import torch
+ 
+ from flow_imb_optimized.kernels import head_middle, native_head
++from flow_imb_optimized.tests._eta_widths import KERNEL_WIDTHS, require_cuda_memory
+ 
+ 
+ class NativeHeadTests(unittest.TestCase):
++    @torch.no_grad()
++    def test_shape_gate_before_compilation(self):
++        # Exercise the native guard even where nvcc or the memory for width
++        # 98 is unavailable. Stop before computing any product.
++        def tensor(shape):
++            return SimpleNamespace(shape=shape, ndim=len(shape), is_cuda=True,
++                                   device=torch.device('cuda:0'), dtype=torch.float32,
++                                   is_contiguous=lambda: True, is_neg=lambda: False)
++
++        with patch.dict(os.environ, QDS_DISABLE_NATIVE_HEAD=''), \
++                patch.object(native_head.sys, 'platform', 'linux'), \
++                patch.object(torch.backends.cuda, 'matmul', SimpleNamespace(allow_tf32=False)), \
++                patch('torch.cuda.device'), patch('torch.cuda.is_current_stream_capturing', return_value=False), \
++                patch('torch.cuda.get_device_capability', return_value=(8, 0)), \
++                patch.object(native_head, '_runner', return_value=None) as runner, \
++                patch.object(native_head, '_failed', set()):
++            eta4 = tensor((49,) * 4)
++            for width in KERNEL_WIDTHS + (9, 15, 21, 48, 50, 99):
++                with self.subTest(width=width):
++                    native_head._failed.clear()
++                    runner.reset_mock()
++                    dst, op = tensor((width,) + eta4.shape), tensor((width, 49, 49))
++                    self.assertFalse(native_head.try_head(dst, eta4, op))
++                    self.assertEqual(runner.called, width in KERNEL_WIDTHS)
++
+     def test_build_is_cached_by_architecture(self):
+         token = object()
+ 
+@@ -53,27 +80,27 @@
+                 patch.object(native_head, '_failed', set()), patch.object(head_middle, '_failed', set()), \
+                 patch.object(head_middle, '_used', set()), torch.cuda.stream(torch.cuda.Stream()):
+             a = rand(n**4+1)[1:].view((n,)*4)
+-            for width in (11, 12, 13, 49):
+-                if width == 49 and torch.cuda.mem_get_info()[0] < 6 * 2**30:
+-                    continue
+-                b = rand((width, n, n))
+-                offset = width*n*n
+-                dst = rand(offset+width*n**4)[offset:].view(width,n,n,n,n)
+-                expected = torch.empty_like(dst)
+-                self.assertTrue(head_middle.available_for(dst, a, b))
+-                with patch.dict(os.environ, {'QDS_DISABLE_NATIVE_HEAD': '1'}):
+-                    self.assertFalse(native_head.try_head(dst, a, b))
+-                    self.assertTrue(head_middle.try_accumulate(expected, a, b))
+-                self.assertTrue(native_head.try_head(dst, a, b))
+-                self.assertTrue(torch.equal(dst.view(torch.int32), expected.view(torch.int32)))
++            for width in KERNEL_WIDTHS:
++                with self.subTest(width=width):
++                    require_cuda_memory(n, width, slabs=5)  # dst, reference and three products
++                    b = rand((width, n, n))
++                    offset = width*n*n
++                    dst = rand(offset+width*n**4)[offset:].view(width,n,n,n,n)
++                    expected = torch.empty_like(dst)
++                    self.assertTrue(head_middle.available_for(dst, a, b))
++                    with patch.dict(os.environ, {'QDS_DISABLE_NATIVE_HEAD': '1'}):
++                        self.assertFalse(native_head.try_head(dst, a, b))
++                        self.assertTrue(head_middle.try_accumulate(expected, a, b))
++                    self.assertTrue(native_head.try_head(dst, a, b))
++                    self.assertTrue(torch.equal(dst.view(torch.int32), expected.view(torch.int32)))
+ 
+-                def fail(*args):
+-                    dst.fill_(float('nan'))
+-                    return 1
++                    def fail(*args):
++                        dst.fill_(float('nan'))
++                        return 1
+ 
+-                with patch.object(native_head, '_runner', return_value=fail), \
+-                        patch.object(native_head, '_failed', set()):
+-                    self.assertTrue(head_middle.try_accumulate(dst, a, b))
+-                    self.assertIn(dst.device, native_head._failed)
+-                    self.assertTrue(torch.equal(dst.view(torch.int32), expected.view(torch.int32)))
+-                del dst, expected
++                    with patch.object(native_head, '_runner', return_value=fail), \
++                            patch.object(native_head, '_failed', set()):
++                        self.assertTrue(head_middle.try_accumulate(dst, a, b))
++                        self.assertIn(dst.device, native_head._failed)
++                        self.assertTrue(torch.equal(dst.view(torch.int32), expected.view(torch.int32)))
++                    del dst, expected
+--- a/flow_imb_optimized/tests/test_stage_eta.py
++++ b/flow_imb_optimized/tests/test_stage_eta.py
+@@ -7,6 +7,7 @@
+ from flow_imb_optimized import ode_lowmem as ode, rhs_kernels as kernels, stage_eta
+ from flow_imb_optimized.optimization import OptimizationOptions
+ from flow_imb_optimized.stage_eta import produce_eta_interval, replay_eta_packet
++from flow_imb_optimized.tests._eta_widths import SHARD_WIDTHS
+ from flow_imb_optimized.torch_flow import _ex_helper_torch, _no_helper_torch
+ 
+ 
+@@ -137,6 +138,68 @@
+                 ops = actual
+ 
+     @torch.no_grad()
++    def test_packed_reverse_reuses_workspace_and_merges_component_calls(self):
++        # Keep all production shard widths but shrink n to exercise the real
++        # integrator and operator RHS on CPU without multi-GiB allocations.
++        self.addCleanup(torch.set_num_threads, torch.get_num_threads())
++        torch.set_num_threads(1)
++        n = 4
++        generator = torch.Generator().manual_seed(42)
++        no = _no_helper_torch(n, 'cpu')
++        opts = OptimizationOptions()
++
++        def sample(shape):
++            return torch.randn(shape, generator=generator) * .01
++
++        for b in SHARD_WIDTHS:
++            reference_ws = stage_eta.ReplayWorkspace()
++            packed_ws = stage_eta.ReplayWorkspace(pack_components=True)
++            shapes = ((b, n, n), (b,) + (n,) * 4) * 2
++            reference = actual = tuple(sample(shape) for shape in shapes)
++            stages = None
++            for flags in ((False,), (True,), (True, False), (False, True, True)):
++                with self.subTest(width=b, flags=flags):
++                    nfe = 6 * len(flags)
++                    payload = (sample((nfe, n, n)), sample((nfe,) + (n,) * 4),
++                               sample((21 * len(flags),)))
++                    with patch.object(kernels, 'operator_axis_tail_k', wraps=kernels.operator_axis_tail_k) as rhs:
++                        reference, calls = replay_eta_packet(
++                            reference, payload, flags, no, optimizations=opts, _workspace=reference_ws)
++                        self.assertEqual(rhs.call_count, 2 * nfe)
++                        rhs.reset_mock()
++                        actual, packed_calls = replay_eta_packet(
++                            actual, payload, flags, no, optimizations=opts, _workspace=packed_ws)
++                        self.assertEqual(rhs.call_count, nfe)
++                        for invocation in rhs.call_args_list:
++                            self.assertEqual(invocation.args[2].shape, (2*b, n, n))
++                            self.assertEqual(invocation.args[3].shape, (2*b,) + (n,) * 4)
++                    self.assertEqual(calls, nfe)
++                    self.assertEqual(packed_calls, nfe)
++                    self.assertEqual(tuple(v.shape for v in actual), shapes)
++                    self.assertEqual(packed_ws.stages.shape, reference_ws.stages.shape)
++                    self.assertEqual(packed_ws.endpoint.shape, reference_ws.endpoint.shape)
++                    if stages is not None:
++                        self.assertIs(packed_ws.stages, stages)
++                    stages = packed_ws.stages
++                    for v, expected in zip(actual, reference):
++                        self.assertTrue(v.is_contiguous())
++                        self.assertEqual(v.untyped_storage().data_ptr(), packed_ws.endpoint.untyped_storage().data_ptr())
++                        torch.testing.assert_close(v, expected, rtol=0, atol=0)
++
++    def test_packed_reverse_rejects_mismatched_components_before_allocation(self):
++        def pair(b):
++            return torch.empty(b, 4, 4), torch.empty((b,) + (4,) * 4)
++
++        o2, o4 = pair(2)
++        other2, other4 = pair(3)
++        for operators in ((o2, o4, other2, o4), (o2, o4, o2, other4), (o2, other4, o2, other4)):
++            ws = stage_eta.ReplayWorkspace(pack_components=True)
++            with self.assertRaisesRegex(ValueError, 'Mismatched operator shapes'):
++                replay_eta_packet(operators, (), (), None, optimizations=OptimizationOptions(), _workspace=ws)
++            self.assertIsNone(ws.endpoint)
++            self.assertIsNone(ws.stages)
++
++    @torch.no_grad()
+     def test_reverse_endpoint_trial_preserves_anchored_packets_and_retries(self):
+         n = 4
+         masks = (_ex_helper_torch(n, 'cpu'), _no_helper_torch(n, 'cpu'))

@@ -1,0 +1,84 @@
+--- a/flow_imb_optimized/rhs_kernels.py
++++ b/flow_imb_optimized/rhs_kernels.py
+@@ -81,7 +81,7 @@
+     at every shape measured, so they keep the einsum form; t2's accumulate is
+     additionally fused with the axis rotation the einsum returns (see
+     ``kernels/perm_accum.py``), which removes the strided read and stays
+-    bitwise identical. Set QDS_N49_FUSED_HEAD=1 to use the alternate t1/t2
++    bitwise identical. Set QDS_N49_FUSED_HEAD=1 to use the alternate t0/t1/t2
+     GEMM layouts and single Triton accumulation on supported n=49 shards.
+     """
+     n3 = n * n * n
+@@ -89,16 +89,13 @@
+         (batch, n, n, n, n), device=o2.device, dtype=o2.dtype)
+     dest = d4.view(batch, n3, n)
+     left = eta4.reshape(n3, n).expand(batch, -1, -1)
+-    torch.baddbmm(dest, left, o2, beta=0, alpha=1, out=dest)
+-    fused = False
+-    if head_middle.available_for(d4, eta4, o2):
+-        fused = head_middle.try_accumulate(d4, eta4, o2)
+-        if not fused:
+-            # A failed launch can leave partial writes. Restore t0 before
+-            # accumulating either original middle term into the caller's out.
+-            torch.baddbmm(dest, left, o2, beta=0, alpha=1, out=dest)
+-    del left  # reshape may have materialized a strided eta4
++    # The fused head includes t0. Failed launches can leave partial
++    # writes, so the beta=0 GEMM initializes dst again before the fallback.
++    fused = (head_middle.available_for(d4, eta4, o2)
++             and head_middle.try_accumulate(d4, eta4, o2))
+     if not fused:
++        torch.baddbmm(dest, left, o2, beta=0, alpha=1, out=dest)
++        del left
+         d4 -= torch.einsum('abcd,sec->sabed', eta4, o2)
+         tmp = torch.einsum('abcd,sbf->safcd', eta4, o2)
+         if not perm_add(d4, tmp):
+--- a/flow_imb_optimized/kernels/head_middle.py
++++ b/flow_imb_optimized/kernels/head_middle.py
+@@ -1,4 +1,4 @@
+-"""Optional fused accumulation of the two middle eta4 x O2 products at n=49."""
++"""Optional fused assembly of three eta4 x O2 products at n=49."""
+ import os
+ 
+ import torch
+@@ -47,7 +47,9 @@
+ 
+ if triton is not None:
+     @triton.jit
+-    def _accumulate_middle(out, t1, t2, count: tl.constexpr, n: tl.constexpr,
++    def _accumulate_middle(out, t0, t1, t2, count: tl.constexpr, n: tl.constexpr,
++                           s0: tl.constexpr, a0: tl.constexpr, b0: tl.constexpr,
++                           c0: tl.constexpr, d0: tl.constexpr,
+                            s1: tl.constexpr, a1: tl.constexpr, b1: tl.constexpr,
+                            c1: tl.constexpr, d1: tl.constexpr,
+                            s2: tl.constexpr, a2: tl.constexpr, b2: tl.constexpr,
+@@ -56,23 +58,27 @@
+         valid = i < count
+         d, c = i % n, i // n % n
+         b, a, s = i // (n*n) % n, i // (n**3) % n, i // (n**4)
++        j0 = s*s0 + a*a0 + b*b0 + c*c0 + d*d0
+         j1 = s*s1 + a*a1 + b*b1 + c*c1 + d*d1
+         j2 = s*s2 + a*a2 + b*b2 + c*c2 + d*d2
+-        value = (tl.load(out+i, valid, 0.) - tl.load(t1+j1, valid, 0.)) + tl.load(t2+j2, valid, 0.)
++        value = (tl.load(t0+j0, valid, 0.) - tl.load(t1+j1, valid, 0.)) + tl.load(t2+j2, valid, 0.)
+         tl.store(out+i, value, valid)
+ 
+ 
+ def try_accumulate(dst, eta4, o2):
+-    """Apply (-t1,+t2) after available_for. On failure the caller must reset dst."""
++    """Write t0-t1+t2 after available_for. On failure the caller must reset dst."""
+     key = (dst.device.index, dst.shape[0])
+     try:
+         # Reversing the operands changes the BLAS output strides. Read both
+         # layouts directly, in the same operation order as two eager updates.
++        # One tall GEMM in place of the batch of narrow products. Consume
++        # the (a,b,c,s,d) result directly, without a transpose/copy.
++        t0 = torch.einsum('abcd,sdf->sabcf', eta4, o2)
+         t1 = torch.einsum('sec,abcd->sabed', o2, eta4)
+         t2 = torch.einsum('sbf,abcd->safcd', o2, eta4)
+         with torch.cuda.device(dst.device):
+             _accumulate_middle[(triton.cdiv(dst.numel(), 512),)](
+-                dst, t1, t2, dst.numel(), 49, *t1.stride(), *t2.stride(), 512)
++                dst, t0, t1, t2, dst.numel(), eta4.shape[0], *t0.stride(), *t1.stride(), *t2.stride(), 512)
+     except Exception:
+         _failed.add(key)
+         return False

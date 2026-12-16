@@ -1,0 +1,33 @@
+--- a/flow_imb_optimized/kernels/head_middle.py
++++ b/flow_imb_optimized/kernels/head_middle.py
+@@ -36,7 +36,7 @@
+ def available_for(dst, eta4, o2):
+     if not enabled() or triton is None or not dst.is_cuda or torch.version.hip is not None:
+         return False
+-    return (dst.ndim == 5 and dst.shape[0] in (11, 12, 13, 49) and dst.shape[1:] == (49,) * 4
++    return (dst.ndim == 5 and dst.shape[0] in (10, 11, 12, 13, 14, 49) and dst.shape[1:] == (49,) * 4
+             and eta4.shape == dst.shape[1:] and o2.shape == (dst.shape[0], 49, 49)
+             and dst.device == eta4.device == o2.device
+             and dst.dtype == eta4.dtype == o2.dtype == torch.float32
+--- a/flow_imb_optimized/kernels/native_head.py
++++ b/flow_imb_optimized/kernels/native_head.py
+@@ -132,7 +132,7 @@
+     """After head_middle.available_for, overwrite dst or let the caller rebuild it."""
+     device = dst.device
+     if (sys.platform != 'linux' or not dst.is_cuda or os.environ.get('QDS_DISABLE_NATIVE_HEAD')
+-            or dst.ndim != 5 or dst.shape[1:] != (49,)*4 or dst.shape[0] not in (11, 12, 13, 49)
++            or dst.ndim != 5 or dst.shape[1:] != (49,)*4 or dst.shape[0] not in (10, 11, 12, 13, 14, 49)
+             or eta4.shape != dst.shape[1:] or o2.shape != (dst.shape[0], 49, 49)
+             or not all(t.device == device and t.dtype == torch.float32 and t.is_contiguous()
+                        for t in (dst, eta4, o2))
+--- a/flow_imb_optimized/kernels/triton_tail.py
++++ b/flow_imb_optimized/kernels/triton_tail.py
+@@ -238,7 +238,7 @@
+ 
+ def _use_grouped_t7(o4, no, apply_mask, block_cd, num_warps):
+     batch, n = o4.shape[:2]
+-    return (((n == 49 and batch in (11, 12, 13, 49)) or (n == 64 and batch == 16))
++    return (((n == 49 and batch in (10, 11, 12, 13, 14, 49)) or (n == 64 and batch == 16))
+             and apply_mask and no.numel() == n**4
+             and block_cd == 64 and num_warps == 4
+             and not torch.backends.cuda.matmul.allow_tf32

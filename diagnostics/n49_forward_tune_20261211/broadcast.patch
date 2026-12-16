@@ -1,0 +1,58 @@
+--- a/flow_imb_optimized/forward_eta.py
++++ b/flow_imb_optimized/forward_eta.py
+@@ -42,7 +42,8 @@
+ 
+     def __enter__(self):
+         self.producer = torch.cuda.current_stream(self.devices[self.owner])
+-        self.send = torch.cuda.Stream(device=self.devices[self.owner])
++        self.senders = {rank: torch.cuda.Stream(device=self.devices[self.owner])
++                        for rank in range(len(self.devices)) if rank != self.owner}
+         self.receivers = [torch.cuda.Stream(device=d) for d in self.devices]
+         self.consumers = [torch.cuda.Stream(device=d) for d in self.devices]
+         for rank, (dev, stream) in enumerate(zip(self.devices, self.consumers)):
+@@ -58,13 +59,22 @@
+         if rank == self.owner:
+             return payload, ready
+         receiver = self.receivers[rank]
+-        with torch.cuda.stream(self.send), torch.cuda.stream(receiver):
+-            self.send.wait_event(ready)
++        sender = self.senders[rank]
++        # Register all DMA readers before any copy can fail partway through.
++        for value in payload:
++            value.record_stream(sender)
++        with torch.cuda.stream(sender), torch.cuda.stream(receiver):
++            sender.wait_event(ready)
+             local = tuple(v.to(self.devices[rank], non_blocking=True) for v in payload)
+             copied = receiver.record_event()
+-        for value in payload:
+-            value.record_stream(self.send)
+         return local, copied
++
++    @torch.no_grad()
++    def _copy_and_consume(self, rank, payload, ready, flags, final):
++        # The rank's FIFO keeps its received packets and FSAL updates in order.
++        # Other ranks may submit their copies on the producer GPU concurrently.
++        local, available = self._send(rank, payload, ready)
++        return self._consume(rank, local, available, flags, final)
+ 
+     @torch.no_grad()
+     def _consume(self, rank, payload, ready, flags, final):
+@@ -107,8 +117,7 @@
+         self.pending.append(futures)
+         self.metrics['peak_pending_packets'] = max(self.metrics['peak_pending_packets'], len(self.pending))
+         for rank, worker in enumerate(self.o_workers):
+-            local, available = self._send(rank, payload, ready)
+-            futures.append(worker.submit(self._consume, rank, local, available, flags, final))
++            futures.append(worker.submit(self._copy_and_consume, rank, payload, ready, flags, final))
+         self.metrics['packets'] += 1
+         self.metrics['accepted_trials'] += sum(flags)
+         self.metrics['rejected_trials'] += len(flags) - sum(flags)
+@@ -162,7 +171,7 @@
+             for worker in self.o_workers:
+                 worker.shutdown(wait=True)
+             # Exceptions can leave peer DMA and replay kernels enqueued.
+-            for stream in (self.producer, self.send, *self.receivers, *self.consumers):
++            for stream in (self.producer, *self.senders.values(), *self.receivers, *self.consumers):
+                 stream.synchronize()
+             self.pending.clear()
+             self.history = None

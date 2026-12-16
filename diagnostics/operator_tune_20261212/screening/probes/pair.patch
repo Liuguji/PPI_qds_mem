@@ -1,0 +1,102 @@
+--- a/flow_imb_optimized/rhs_kernels.py
++++ b/flow_imb_optimized/rhs_kernels.py
+@@ -365,10 +365,10 @@
+                       beta=1, alpha=sign, out=dest)
+     dest = result.view(n, n**3)
+     torch.addmm(dest, b, a.view(n, n**3), beta=1, alpha=-1, out=dest)
+-    return result.mul_(no.reshape_as(a))
+-
+-
+-def h_optimized_fused(h2, h4, ex, no, reverse=False):
++    return result if no is None else result.mul_(no.reshape_as(a))
++
++
++def h_optimized_fused(h2, h4, ex, no, reverse=False, *, _out_h4=None):
+     """``h_optimized`` with the fused eta assembly."""
+     eta2, eta4 = build_eta_fused(h2, h4, ex, no)
+     if reverse:
+@@ -381,6 +381,14 @@
+             and not torch.is_grad_enabled() and not torch.is_autocast_enabled()
+             and not torch.backends.cuda.matmul.allow_tf32
+             and all(x.is_contiguous() for x in (h4, h2, eta4, eta2))):
++        if _out_h4 is not None:
++            from .kernels.triton_eta import try_write_dh4
++            left = _con42_axis(eta4, h2, None)
++            right = _con42_axis(h4, eta2, None)
++            if try_write_dh4(left, right, no, _out_h4):
++                return eta2, eta4, dh2, _out_h4
++            mask = no.reshape_as(h4)
++            return eta2, eta4, dh2, left.mul_(mask).sub_(right.mul_(mask))
+         contract = _con42_axis
+     dh4 = contract(eta4, h2, no)
+     dh4.sub_(contract(h4, eta2, no))
+--- a/flow_imb_optimized/stage_eta.py
++++ b/flow_imb_optimized/stage_eta.py
+@@ -28,7 +28,8 @@
+         self.nfe = 0
+ 
+     def __call__(self, t, state, out=None):
+-        eta2, eta4, dh2, dh4 = kernels.h_optimized_fused(*state, *self.masks, reverse=self.reverse)
++        eta2, eta4, dh2, dh4 = kernels.h_optimized_fused(
++            *state, *self.masks, reverse=self.reverse, _out_h4=None if out is None else out[1])
+         self.nfe += 1
+         if self.in_trial or not self.etas:
+             self.etas.append((eta2, eta4))
+@@ -38,7 +39,8 @@
+         # participate in the actual DOPRI5 trial and is deliberately discarded.
+         if out is not None:
+             out[0].copy_(dh2)
+-            out[1].copy_(dh4)
++            if out[1] is not dh4:
++                out[1].copy_(dh4)
+             return out
+         return dh2, dh4
+ 
+--- a/flow_imb_optimized/kernels/triton_eta.py
++++ b/flow_imb_optimized/kernels/triton_eta.py
+@@ -46,6 +46,16 @@
+ 
+ 
+ if triton is not None:
++    @triton.jit
++    def _write_dh4(LEFT, RIGHT, NO, OUT, TOTAL, BLOCK: tl.constexpr):
++        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++        valid = i < TOTAL
++        m = tl.load(NO + i, valid, 0.)
++        # Preserve separate product rounding and the sign of masked zeros.
++        left = tl.load(LEFT + i, valid, 0.) * m
++        right = tl.load(RIGHT + i, valid, 0.) * m
++        tl.store(OUT + i, left - right, valid)
++
+     @triton.jit
+     def _eta_hint_vint_kernel(H4, EX, NO, ENERGY, HINT0, VINT,
+                               TOTAL, N: tl.constexpr, BLOCK: tl.constexpr,
+@@ -237,3 +247,28 @@
+         _failed_diag_launches.add((hint.device, n))
+         raise DiagonalLaunchError("Triton diagonal action unavailable") from exc
+     return True
++
++_failed_dh4 = set()
++
++
++def try_write_dh4(left, right, no, out):
++    """Combine both contractions into a disjoint RK row or let the caller refill it."""
++    size = left.numel()
++    key = (left.device, size)
++    if (not left.is_cuda or not 0 < size < 2**31 or key in _failed_dh4
++            or not triton_available() or torch.is_grad_enabled()
++            or out.shape != left.shape or right.shape != left.shape
++            or not all(v.device == left.device and v.dtype == torch.float32
++                       and v.numel() == size and v.is_contiguous()
++                       for v in (left, right, no, out))):
++        return False
++    try:
++        with torch.cuda.device(left.device):
++            _write_dh4[(triton.cdiv(size, DEFAULT_BLOCK),)](
++                left, right, no, out, size, DEFAULT_BLOCK, enable_fp_fusion=False)
++    except torch.cuda.OutOfMemoryError:
++        raise
++    except Exception:
++        _failed_dh4.add(key)
++        return False
++    return True

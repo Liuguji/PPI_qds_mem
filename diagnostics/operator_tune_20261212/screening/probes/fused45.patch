@@ -1,0 +1,218 @@
+--- /dev/null
++++ b/flow_imb_optimized/kernels/fused45.py
+@@ -0,0 +1,164 @@
++"""FP32 t4/t5 commutator for contiguous n=49 operator slabs."""
++import ctypes
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++import threading
++
++import torch
++
++
++# One CTA owns a 49 x 49 slab. The 8 x 8 threads each compute a 6 x 6
++# register tile plus at most two entries of the remaining row and column.
++# Accumulate each dot separately in ascending K order, matching the two
++# FP32 GEMMs including the original subtraction and addition rounding.
++_SOURCE = r"""
++#include <cuda_runtime.h>
++
++__global__ void commutator(const float *__restrict__ x, const float *__restrict__ w,
++                           float *__restrict__ dst) {
++    constexpr int N = 49, NN = N*N;
++    int tid = threadIdx.x, tx = tid%8, ty = tid/8, base = blockIdx.x * NN;
++    __shared__ float m[NN], e[NN];
++    #pragma unroll
++    for (int j=0; j<NN; j+=64) {
++        int k = j+tid;
++        if (k<NN) {
++            m[k] = x[base+k];
++            e[k] = w[k];
++        }
++    }
++    __syncthreads();
++
++    float val[6][6], last_r = 0.f, last_c = 0.f;
++    #pragma unroll
++    for (int pass=0; pass<2; ++pass) {
++        const float *a = pass ? e : m, *b = pass ? m : e;
++        float acc[6][6] = {}, row = 0.f, col = 0.f;
++        #pragma unroll 7
++        for (int k=0; k<N; ++k) {
++            float ar[6], bc[6];
++            #pragma unroll
++            for (int i=0; i<6; ++i) {
++                ar[i] = a[(ty+i*8)*N+k];
++                bc[i] = b[k*N+tx+i*8];
++            }
++            #pragma unroll
++            for (int i=0; i<6; ++i) {
++                #pragma unroll
++                for (int j=0; j<6; ++j)
++                    acc[i][j] = __fmaf_rn(ar[i],bc[j],acc[i][j]);
++            }
++            int q = tid<N ? tid : 0;
++            row = __fmaf_rn(a[(N-1)*N+k],b[k*N+q],row);
++            col = __fmaf_rn(a[q*N+k],b[k*N+N-1],col);
++        }
++        #pragma unroll
++        for (int i=0; i<6; ++i) {
++            #pragma unroll
++            for (int j=0; j<6; ++j) {
++                int p = base+(ty+i*8)*N+tx+j*8;
++                if (pass==0) val[i][j] = __fsub_rn(dst[p],acc[i][j]);
++                else dst[p] = __fadd_rn(val[i][j],acc[i][j]);
++            }
++        }
++        if (tid<N) {
++            int r = base+(N-1)*N+tid, c = base+tid*N+(N-1);
++            if (pass==0) {
++                last_r = __fsub_rn(dst[r],row);
++                if (tid<N-1) last_c = __fsub_rn(dst[c],col);
++            } else {
++                dst[r] = __fadd_rn(last_r,row);
++                if (tid<N-1) dst[c] = __fadd_rn(last_c,col);
++            }
++        }
++    }
++}
++
++extern "C" int run(int slabs, const float *x, const float *w,
++                   float *dst, cudaStream_t stream) {
++    commutator<<<slabs,64,0,stream>>>(x,w,dst);
++    return (int)cudaGetLastError();
++}
++"""
++
++_lock = threading.Lock()
++_runners = {}
++_failed = set()
++_used = set()
++
++
++def _build(arch):
++    nvcc = shutil.which('nvcc')
++    if not nvcc:
++        candidate = Path(os.environ.get('CUDA_HOME', '/usr/local/cuda')) / 'bin' / 'nvcc'
++        if not candidate.is_file():
++            return None
++        nvcc = str(candidate)
++    # No shell, persistent writable binary cache, or Python/C++ headers.
++    with tempfile.TemporaryDirectory(prefix='qds_fused45_') as tmp:
++        path = Path(tmp)
++        (path / 'kernel.cu').write_text(_SOURCE)
++        subprocess.run([os.path.abspath(nvcc), '-O3', '-std=c++17', '-arch=sm_%d%d' % arch,
++                        '-Xcompiler=-fPIC', '--shared', 'kernel.cu', '-o', 'kernel.so'],
++                       cwd=tmp, check=True, capture_output=True, timeout=90)
++        run = ctypes.CDLL(str(path / 'kernel.so')).run
++        run.argtypes = [ctypes.c_int] + [ctypes.c_void_p]*4
++        run.restype = ctypes.c_int
++        return run
++
++
++def _runner(arch):
++    # Concurrent per-device workers share one compilation per architecture.
++    if arch not in _runners:
++        with _lock:
++            if arch not in _runners:
++                try:
++                    _runners[arch] = _build(arch)
++                except (OSError, subprocess.SubprocessError, AttributeError):
++                    _runners[arch] = None
++    return _runners[arch]
++
++
++def available_for(dst, o4, eta2):
++    return (sys.platform == 'linux' and not os.environ.get('QDS_DISABLE_FUSED45')
++            and dst.is_cuda and torch.version.hip is None and dst.device not in _failed
++            and dst.ndim == 5 and dst.shape[1:] == (49,)*4 and 0 < dst.numel() < 2**31
++            and o4.shape == dst.shape and eta2.shape == (49,49)
++            and dst.device == o4.device == eta2.device
++            and dst.dtype == o4.dtype == eta2.dtype == torch.float32
++            and all(x.is_contiguous() and not x.is_neg() for x in (dst, o4, eta2))
++            and not torch.backends.cuda.matmul.allow_tf32
++            and not torch.is_autocast_enabled() and not torch.is_grad_enabled())
++
++
++def used_shapes():
++    return sorted(_used)
++
++
++def try_accumulate(dst, o4, eta2):
++    """Return False before any write if unavailable. Rebuild dst on launch error."""
++    if not available_for(dst, o4, eta2):
++        return False
++    device = dst.device
++    key = (device.index, dst.shape[0])
++    with torch.cuda.device(device):
++        if key not in _used and torch.cuda.is_current_stream_capturing():
++            return False
++        run = _runner(torch.cuda.get_device_capability(device))
++        if run is None:
++            _failed.add(device)
++            return False
++        try:
++            code = run(dst.numel()//(49*49), o4.data_ptr(), eta2.data_ptr(),
++                       dst.data_ptr(), torch.cuda.current_stream().cuda_stream)
++            if code:
++                raise RuntimeError(f'fused45 launch failed with CUDA error {code}')
++        except Exception:
++            _failed.add(device)
++            raise
++    _used.add(key)
++    return True
+--- a/flow_imb_optimized/rhs_kernels.py
++++ b/flow_imb_optimized/rhs_kernels.py
+@@ -7,7 +7,7 @@
+ 
+ import torch
+ 
+-from .kernels import head_middle
++from .kernels import fused45, head_middle
+ from .kernels.perm_accum import perm_add
+ from .kernels.triton_fused4 import available_for as fused4_available, fused4_head
+ from .optimization import RHS_BACKENDS
+@@ -222,8 +222,8 @@
+     """``operator_axis_tail`` with t6/t7 and the mask folded into Triton.
+ 
+     At n=64 the four t0/t1/t4/t5 terms use the fused Triton head, where the
+-    former 49-to-64 padding waste disappears.  Other sizes keep t4/t5 on
+-    vendor BLAS because they are tall GEMMs that already reach 11-15 TFLOPS.
++    former 49-to-64 padding waste disappears.  At n=49 a CUDA kernel fuses t4/t5
++    on 49x49 slabs. Other sizes and unsupported setups keep vendor BLAS.
+     t6/t7 remain the contractions that ``baddbmm`` splits into batches of tiny
+     n x n products; the tail kernel keeps (c, d) as one long N axis and applies
+     the antisymmetry mask in the t7 epilogue, so the separate ``d4 * no`` pass
+@@ -259,13 +259,21 @@
+             fused = False
+     if not fused:
+         d4 = head_terms(eta4, o2, batch, n, out=out)
+-        # t4 then t5, exactly as in operator_axis_tail.
+-        dest = d4.reshape(-1, n)
+-        torch.addmm(dest, o4.reshape(-1, n), eta2, beta=1, alpha=-1, out=dest)
+-        dest = d4.reshape(batch * n * n, n, n)
+-        torch.baddbmm(dest, eta2.expand(batch * n * n, -1, -1),
+-                      o4.reshape(batch * n * n, n, n),
+-                      beta=1, alpha=1, out=dest)
++        pair = False
++        if tail_available and n == 49:
++            try:
++                pair = fused45.try_accumulate(d4, o4, eta2)
++            except Exception:
++                # A failed launch can leave a partially updated destination.
++                d4 = head_terms(eta4, o2, batch, n, out=out)
++        if not pair:
++            # t4 then t5, exactly as in operator_axis_tail.
++            dest = d4.reshape(-1, n)
++            torch.addmm(dest, o4.reshape(-1, n), eta2, beta=1, alpha=-1, out=dest)
++            dest = d4.reshape(batch * n * n, n, n)
++            torch.baddbmm(dest, eta2.expand(batch * n * n, -1, -1),
++                          o4.reshape(batch * n * n, n, n),
++                          beta=1, alpha=1, out=dest)
+     if not tail_available:
+         for leading, width, left, sign in (
+                 (batch*n, n*n, eta2.T, -1), (batch, n**3, eta2, 1)):

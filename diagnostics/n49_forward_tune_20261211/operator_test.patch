@@ -1,0 +1,35 @@
+--- a/flow_imb_optimized/tests/test_forward_eta.py
++++ b/flow_imb_optimized/tests/test_forward_eta.py
+@@ -114,6 +114,32 @@
+                     for actual, expected in zip(states[rank][:2], states[owner][:2]):
+                         self.assertTrue(torch.equal(actual,expected))
+                 self.assertIsNone(executor.states)
++
++    def test_workspace_matches_owned_replay_across_rejected_and_accepted_packets(self):
++        from flow_imb_optimized.stage_eta import ForwardReplayWorkspace
++
++        executor, states = _two_cpu_ranks()
++        reference = tuple(states[1][2:])
++        current = tuple(x.clone() for x in reference)
++        no = executor.masks[1][1]
++        n = reference[0].shape[-1]
++        rng = torch.Generator().manual_seed(17)
++        workspace = ForwardReplayWorkspace()
++        reference_fsal = fsal = None
++        for flags in ((False,), (False, True), (True, False), (True,)):
++            count = 6 * len(flags) + int(fsal is None)
++            payload = (torch.randn(count, n, n, generator=rng) * .1,
++                       torch.randn((count,) + (n,)*4, generator=rng) * .1,
++                       torch.randn(21 * len(flags), generator=rng) * .001)
++            reference, expected_calls, reference_fsal = replay_forward_eta_packet(
++                reference, payload, flags, no, optimizations=executor.options, initial_f0=reference_fsal)
++            current, calls, fsal = replay_forward_eta_packet(
++                current, payload, flags, no, optimizations=executor.options, initial_f0=fsal,
++                _workspace=workspace)
++            with self.subTest(flags=flags):
++                self.assertEqual(calls, expected_calls)
++                for actual, expected in zip((*current, fsal), (*reference, reference_fsal)):
++                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+ 
+     def test_next_h_starts_before_prior_operator_finite_check_completes(self):
+         o_started = threading.Event()

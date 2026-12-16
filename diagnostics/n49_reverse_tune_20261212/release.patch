@@ -1,0 +1,509 @@
+--- a/flow_imb_optimized/pipeline.py
++++ b/flow_imb_optimized/pipeline.py
+@@ -131,12 +131,20 @@
+                     and counter in ('forward_joint', 'recompute_h'))
+                 initial_f0 = previous_derivatives.pop(step_key, None) if reuse_derivative else None
+                 if reuse_first_step or reuse_derivative:
+-                    endpoint, metadata = solve_endpoint(
+-                        rhs, state, times, rtol=rtol, atol=atol,
+-                        options=options, hamiltonian_only=ode_error_control == 'hamiltonian',
+-                        optimizations=optimization_settings, return_metadata=True,
+-                        initial_f0=initial_f0, return_f1=reuse_derivative,
+-                        autonomous=reuse_derivative)
++                    result = None
++                    if counter == 'recompute_h' and initial_f0 is not None and ode_error_control == 'hamiltonian':
++                        from .stage_eta import try_recompute_step
++                        result = try_recompute_step(rhs, state, delta, rtol, atol,
++                                                    optimization_settings, initial_f0, options)
++                    if result is None:
++                        result = solve_endpoint(
++                            rhs, state, times, rtol=rtol, atol=atol,
++                            options=options, hamiltonian_only=ode_error_control == 'hamiltonian',
++                            optimizations=optimization_settings, return_metadata=True,
++                            initial_f0=initial_f0, return_f1=reuse_derivative,
++                            autonomous=reuse_derivative)
++                    endpoint, metadata = result
++                    del result
+                     if initial_f0 is not None:
+                         derivative_cache_hits[counter] += 1
+                     if reuse_derivative:
+@@ -1179,7 +1187,7 @@
+     required_buffer_bytes = segment_slots * estimated_slot_bytes
+     eta_payload_budget = 0
+     if reverse_eta_broadcast:
+-        # A three-trial packet holds 1+18 eta stages and 3*21 weights.
++        # Allow 18 transmitted stages plus the retained endpoint eta and 3*21 weights.
+         # Include one packet being assembled in addition to two GPU credits.
+         eta_payload_budget = 3 * (19 * per_h + 63 * 8)
+         required_buffer_bytes += eta_payload_budget
+--- a/flow_imb_optimized/stage_eta.py
++++ b/flow_imb_optimized/stage_eta.py
+@@ -65,7 +65,11 @@
+             raise RuntimeError('Incomplete DOPRI5 stage-eta packet')
+         # In forward flow every shard carries its accepted O derivative across
+         # packet and interval boundaries. It needs no copy of the matching eta.
+-        eta2, eta4 = zip(*(self.etas[1:] if self.omit_cached_eta else self.etas))
++        # Reverse consumers only need the final weighted state. The
++        # controller still keeps the last accepted eta to seed another packet.
++        first = 1 if self.omit_cached_eta else 0
++        end = -1 if self.reverse else None
++        eta2, eta4 = zip(*self.etas[first:end])
+         payload = (torch.stack(eta2), torch.stack(eta4), torch.cat(self.weights))
+         self.emit(payload, tuple(self.flags), final)
+         # Following an accepted step the last RK derivative is the next first
+@@ -130,7 +134,7 @@
+     return tableau, scalars.unbind()
+ 
+ 
+-def _forward_endpoint_trial(rhs, h, delta, rtol, atol, config, initial_f0):
++def _forward_endpoint_trial(rhs, h, delta, rtol, atol, config, initial_f0, *, record_stages=True):
+     """One real DOPRI5 trial, clipped to the sole prescribed endpoint."""
+     from torchdiffeq._impl.misc import _optimal_step_size
+     device = h[0].device
+@@ -141,26 +145,49 @@
+     flat = torch.cat([v.reshape(-1) for v in h])
+     if initial_f0.shape != flat.shape or initial_f0.device != device or initial_f0.dtype != flat.dtype:
+         raise ValueError('initial_f0 must match the flat state shape, dtype and device')
+-    assert torch.isfinite(flat).all(), 'non-finite values in forward H'
++    assert torch.isfinite(flat).all(), 'non-finite values in H'
+     shapes = tuple(v.shape for v in h)
+     norm = ode._HamiltonianNorm(shapes, None)
+     norm.chunk_elements = ode._ERROR_CHUNK_ELEMENTS
+     func = SimpleNamespace(_forward_eta_controller=True, _h_error_sizes=norm.sizes,
+                            _out_forward=ode._TupleRHSOut(rhs, shapes))
+-    rhs.begin_trial(dt.to(flat.dtype), table.beta)
++    if record_stages:
++        rhs.begin_trial(dt.to(flat.dtype), table.beta)
+     y1, f1, error, stages = ode._rk_step(func, flat, initial_f0, zero, dt, dt, table, config)
+     del stages
+     ratio = ode._hamiltonian_error_ratio(error, rt, at, flat, y1, norm)
+     accepted = bool(ratio <= 1)
+-    if accepted:
+-        rhs.callback_accept_step(zero, h, dt)
+-    else:
+-        rhs.callback_reject_step(zero, h, dt)
++    if record_stages:
++        callback = rhs.callback_accept_step if accepted else rhs.callback_reject_step
++        callback(zero, h, dt)
+     next_dt = _optimal_step_size(dt, ratio, safety, ifactor, dfactor, 5).clamp(0, float('inf'))
+     if accepted:
+-        return (ode._TupleRHSOut._flat_views(y1, shapes),
+-                dict(last_dt=next_dt.detach(), accepted_f1=f1.detach().clone())), None
++        metadata = dict(last_dt=next_dt.detach())
++        if not record_stages or not rhs.reverse:
++            metadata['accepted_f1'] = f1.detach().clone()
++        return (ode._TupleRHSOut._flat_views(y1, shapes), metadata), None
+     return None, next_dt
++
++
++def _covers_endpoint(first_step, delta, rtol, atol):
++    if (first_step is None or not isinstance(rtol, (float, int))
++            or not isinstance(atol, (float, int)) or not math.isfinite(delta) or delta <= 0):
++        return False
++    suggestion = float(first_step)
++    return math.isfinite(suggestion) and suggestion >= delta
++
++
++def try_recompute_step(rhs, h, delta, rtol, atol, config, initial_f0, options):
++    """Try one cached H-only step. On rejection seed the caller's normal retry."""
++    if not (_use_fast_forward_controller(h, config)
++            and _covers_endpoint(options.get('first_step'), delta, rtol, atol)):
++        return None
++    result, next_dt = _forward_endpoint_trial(rhs, h, delta, rtol, atol, config, initial_f0,
++                                              record_stages=False)
++    if result is None:
++        options['first_step'] = next_dt
++        options['max_num_steps'] -= 1
++    return result
+ 
+ 
+ def _solve_eta_h(rhs, h, delta, first_step, rtol, atol, optimizations, *, initial_f0=None):
+@@ -171,30 +198,36 @@
+             and config.endpoint_output and config.endpoint_shortcut and config.skip_unused_interpolation):
+         raise ValueError('Stage eta requires stage-major RK reductions and H-controlled endpoint solves')
+     max_steps = 10000
+-    rhs._forward_eta_controller = not rhs.reverse and _use_fast_forward_controller(h, config)
+-    if (rhs._forward_eta_controller and first_step is not None and initial_f0 is not None
+-            and isinstance(rtol, (float, int)) and isinstance(atol, (float, int))
+-            and math.isfinite(delta) and delta > 0):
+-        suggestion = float(first_step)
+-        if math.isfinite(suggestion) and suggestion >= delta:
+-            # torchdiffeq normally clips the proposed step to the endpoint here.
+-            # On rejection the trial already emitted its decision. Resume with
+-            # the original state and FSAL, and its *new* suggested step.
+-            result, first_step = _forward_endpoint_trial(rhs, h, delta, rtol, atol,
+-                                                        config, initial_f0)
+-            if result is not None:
+-                # The trial frame has released its RK workspace before packet
+-                # assembly and the overlapping peer copies allocate storage.
+-                rhs.flush(final=True)
+-                return result
+-            max_steps -= 1
++    tuned = _use_fast_forward_controller(h, config)
++    rhs._forward_eta_controller = not rhs.reverse and tuned
++    if (tuned and (rhs.reverse or initial_f0 is not None)
++            and _covers_endpoint(first_step, delta, rtol, atol)):
++        if rhs.reverse:
++            # A new right anchor replaces the preceding H endpoint. Compute
++            # its own first derivative and eta once, including on rejection.
++            shapes = tuple(v.shape for v in h)
++            initial_f0 = h[0].new_empty(sum(v.numel() for v in h))
++            rhs(None, tuple(v.contiguous() for v in h),
++                out=ode._TupleRHSOut._flat_views(initial_f0, shapes))
++        # torchdiffeq normally clips the proposed step to the endpoint here.
++        # On rejection the trial already emitted its decision. Resume with
++        # the original state and FSAL, and its *new* suggested step.
++        result, first_step = _forward_endpoint_trial(rhs, h, delta, rtol, atol,
++                                                    config, initial_f0)
++        if result is not None:
++            # The trial frame has released its RK workspace before packet
++            # assembly and the overlapping peer copies allocate storage.
++            rhs.flush(final=True)
++            return result
++        max_steps -= 1
+     times = torch.tensor([0., delta], device=h[0].device, dtype=torch.float64)
+     opts = {'norm': ode.hamiltonian_norm, 'step_t': times[1:], 'max_num_steps': max_steps}
+     if first_step is not None:
+         opts['first_step'] = first_step
+     endpoint, metadata = ode.solve_endpoint(rhs, h, times, rtol=rtol, atol=atol, options=opts,
+         optimizations=config, hamiltonian_only=True, return_metadata=True, on_rk_trial=rhs.begin_trial,
+-        initial_f0=initial_f0, return_f1=not rhs.reverse, autonomous=not rhs.reverse)
++        initial_f0=initial_f0, return_f1=not rhs.reverse,
++        autonomous=not rhs.reverse or initial_f0 is not None)
+     rhs.flush(final=True)
+     return endpoint, metadata
+ 
+@@ -211,7 +244,7 @@
+ 
+ 
+ @torch.no_grad()
+-def replay_eta_packet(operators, payload, flags, no, *, optimizations):
++def replay_eta_packet(operators, payload, flags, no, *, optimizations, _workspace=None):
+     """Apply one packet to the local real/imaginary O2/O4 in production order.
+ 
+     No host synchronization is needed. The caller may submit the next packet on
+@@ -219,15 +252,20 @@
+     """
+     if len(operators) != 4:
+         raise ValueError('Inverse stage-eta replay requires both real and imaginary O2/O4')
+-    endpoint, calls, _ = _replay(operators, payload, flags, no, optimizations, None, forward=False)
++    endpoint, calls, _ = _replay(operators, payload, flags, no, optimizations, None,
++                                 forward=False, workspace=_workspace)
+     return endpoint, calls
+ 
+ 
+-class ForwardReplayWorkspace:
++class ReplayWorkspace:
+     """Private to one fixed shard on its single ordered consumer stream."""
+     def __init__(self):
+         self.endpoint = None
+         self.stages = None
++
++
++# Preserve the original forward-only import for existing callers.
++ForwardReplayWorkspace = ReplayWorkspace
+ 
+ 
+ @torch.no_grad()
+@@ -245,7 +283,10 @@
+     eta2, eta4, weights = payload
+     fresh = int(initial_f0 is None)
+     stages = fresh + 6*len(flags)
+-    if (not flags or eta2.shape[0] != stages or eta4.shape[0] != stages
++    calls = stages if forward else stages - 1
++    # Accept older reverse packets carrying the unused last derivative.
++    valid_sizes = (calls, stages)
++    if (not flags or eta2.shape[0] not in valid_sizes or eta4.shape[0] != eta2.shape[0]
+             or weights.numel() != 21*len(flags)):
+         raise ValueError('Stage-eta packet does not match its DOPRI5 decisions')
+     shapes = tuple(x.shape for x in operators)
+@@ -269,6 +310,12 @@
+             stage = 6*attempt + i
+             yi = ode._weighted(k[:i+1], all_weights[stage], current,
+                                stage_major=True, fused=config.stage_sum_fused)
++            # The final weighted state is the DOPRI5 endpoint. In reverse
++            # replay the controller checks H alone, and each new packet
++            # supplies a fresh first eta. Neither an accepted nor a rejected
++            # last attempt needs the endpoint O derivative.
++            if stage + fresh == calls:
++                break
+             if workspace is not None and i == 5:
+                 # yi has consumed all six stage rows. An accepted step replaces
+                 # its FSAL in row 0; a rejected step must preserve that row.
+@@ -287,4 +334,4 @@
+     else:
+         workspace.endpoint = current
+         f1 = k[0]
+-    return ode._TupleRHSOut._flat_views(current, shapes), stages, f1
++    return ode._TupleRHSOut._flat_views(current, shapes), calls, f1
+--- a/flow_imb_optimized/eta_pipeline.py
++++ b/flow_imb_optimized/eta_pipeline.py
+@@ -5,7 +5,12 @@
+ 
+ import torch
+ 
+-from .stage_eta import produce_eta_interval, replay_eta_packet
++from .stage_eta import ReplayWorkspace, produce_eta_interval, replay_eta_packet
++
++
++def _endpoint_finite(flat):
++    """One scalar read covers all four real/imaginary operator components."""
++    return not flat.numel() or bool(torch.isfinite(torch.linalg.vector_norm(flat, ord=float('inf'))))
+ 
+ 
+ def _receive(inbox, stop):
+@@ -37,7 +42,7 @@
+         self.pending = deque()
+         self.metrics = dict(h_rhs_nfe=0, o_rhs_nfe_by_rank=[0] * len(devices), intervals=0,
+                             accepted_trials=0, rejected_trials=0, packets=0, d2d_bytes=0,
+-                            packet_depth=self.depth)
++                            packet_depth=self.depth, replay_endpoint_rhs=False)
+ 
+     def _send(self, rank, payload, ready):
+         """The copy uses the explicit source and destination streams."""
+@@ -122,6 +127,9 @@
+             wait_start.record(stream)
+             stream.wait_event(ready)
+             compute_start.record(stream)
++            # Only the endpoint and scratch storage survive across packets.
++            # Each reverse packet re-evaluates row zero from its own H anchor.
++            workspace = ReplayWorkspace()
+             while True:
+                 packet = _receive(inbox, self.stop)
+                 if packet is None:
+@@ -132,11 +140,11 @@
+                     value.record_stream(stream)
+                 operators, evaluations = replay_eta_packet(
+                     tuple(operator_states[rank]), payload, flags, self.masks[rank][1],
+-                    optimizations=self.options)
++                    optimizations=self.options, _workspace=workspace)
+                 calls += evaluations
+                 operator_states[rank] = list(operators)
+                 if final:
+-                    if self.check_finite and not all(bool(torch.isfinite(v).all()) for v in operators):
++                    if self.check_finite and not _endpoint_finite(workspace.endpoint):
+                         raise _FlowOperatorNonFiniteError('Nonfinite operator state after stage-eta replay')
+                     per_interval.append(calls)
+                     calls = 0
+--- a/flow_imb_optimized/tests/test_eta_pipeline.py
++++ b/flow_imb_optimized/tests/test_eta_pipeline.py
+@@ -37,6 +37,18 @@
+ 
+ 
+ class EtaPipelineTests(unittest.TestCase):
++    def test_flat_endpoint_finite_detects_nonfinite_in_every_component(self):
++        from flow_imb_optimized.eta_pipeline import _endpoint_finite
++        for device in (['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu']):
++            self.assertTrue(_endpoint_finite(torch.empty(0, device=device)))
++            flat = torch.full((4, 64), torch.finfo(torch.float32).max, device=device)
++            self.assertTrue(_endpoint_finite(flat.view(-1)))
++            for component in range(4):
++                for value in (float('nan'), float('inf'), -float('inf')):
++                    changed = flat.clone()
++                    changed[component, -1] = value
++                    self.assertFalse(_endpoint_finite(changed.view(-1)))
++
+     def test_handoff_registers_all_four_initial_tensors_only_on_their_own_stream(self):
+         from flow_imb_optimized.pipeline import _handoff_operator_states
+         devices = [torch.device('cuda:1'), torch.device('cuda:0')]
+@@ -68,7 +80,9 @@
+             return len(controller), 14 if dt is None else 13
+ 
+         def replay(operators, payload, flags, no, **kwargs):
+-            return tuple(v + int(flags[-1]) for v in operators), 7
++            result = tuple(v + int(flags[-1]) for v in operators)
++            kwargs['_workspace'].endpoint = torch.cat(result)
++            return result, 6
+ 
+         with patch('torch.cuda.Stream', return_value=_Stream()), patch('torch.cuda.Event', _Event):
+             with patch('torch.cuda.device', return_value=nullcontext()), patch('torch.cuda.stream', return_value=nullcontext()), patch.object(torch.Tensor, 'record_stream', lambda *args: None), patch('flow_imb_optimized.eta_pipeline.produce_eta_interval', produce), patch('flow_imb_optimized.eta_pipeline.replay_eta_packet', replay):
+@@ -82,18 +96,25 @@
+                         boxes = [queue.Queue(), queue.Queue()]
+                         futures = [pool.submit(runner.consume_segment, rank, boxes[rank], _Event(),
+                                                states, [rank], 0.) for rank in range(2)]
++                        # If a consumer fails, wake the producer waiting for its credit.
++                        def stop_on_failure(future):
++                            if future.exception() is not None:
++                                runner.stop.set()
++
++                        for future in futures:
++                            future.add_done_callback(stop_on_failure)
+                         planes = torch.tensor(anchors)
+                         records.append(runner.submit_segment((planes, planes), _Event(),
+                             grid[left:last + 1], dict(start=start, reverse_left=left), boxes))
+                         for f in futures:
+                             self.assertEqual(f.result(timeout=5)[6]['eta_o_nfe_by_interval'],
+-                                             [14] * (last-left))
++                                             [12] * (last-left))
+                 runner.close()
+         self.assertEqual(deltas, [.1875, .1875, .125, .125])
+         self.assertEqual(controller, [(4, None), (3, 1), (2, 2), (1, 3)])
+         self.assertEqual([r['eta_trial_decisions'] for r in records], [[[False, True]]*3, [[False, True]]])
+         self.assertEqual(runner.metrics['h_rhs_nfe'], 53)
+-        self.assertEqual(runner.metrics['o_rhs_nfe_by_rank'], [56, 56])
++        self.assertEqual(runner.metrics['o_rhs_nfe_by_rank'], [48, 48])
+         self.assertEqual(runner.metrics['d2d_bytes'], 8*3*4)
+         self.assertEqual([int(state[0]) for state in states], [4, 5])
+ 
+@@ -132,7 +153,7 @@
+         flags = [f for s in eta['reverse_segment_records'] for f in s['eta_trial_decisions']]
+         self.assertEqual(counts, [8, 7, 7, 7, 7, 7])
+         self.assertEqual(flags, [[True]] * 6)
+-        self.assertEqual(eta['reverse_eta_metrics']['o_rhs_nfe_by_rank'], [42, 42])
++        self.assertEqual(eta['reverse_eta_metrics']['o_rhs_nfe_by_rank'], [36, 36])
+         self.assertEqual(normal['nfe']['backward_joint'], 86)
+         self.assertEqual(eta['nfe']['backward_eta_h'], 43)
+         for name in ('Density', 'Imbalance', 'H0_diag', 'Hint', 'LIOM Interactions'):
+--- a/flow_imb_optimized/tests/test_stage_eta.py
++++ b/flow_imb_optimized/tests/test_stage_eta.py
+@@ -58,8 +58,10 @@
+                     def emit(payload, flags, final):
+                         nonlocal ops
+                         self.assertLessEqual(len(flags),limit)
++                        self.assertEqual(payload[0].shape[0], 6*len(flags))
++                        self.assertEqual(payload[1].shape[0], 6*len(flags))
+                         ops, calls = replay_eta_packet(ops,payload,flags,masks[1],optimizations=opts)
+-                        self.assertEqual(calls,1+6*len(flags))
++                        self.assertEqual(calls,6*len(flags))
+                         received.append((flags,final))
+                     last_dt, nfe = produce_eta_interval(h, masks, delta, first_step, rtol=tol, atol=tol,
+                         optimizations=opts, emit=emit, max_attempts=limit)
+@@ -74,6 +76,125 @@
+                     torch.testing.assert_close(last_dt,meta['last_dt'],rtol=0,atol=0)
+                     for actual,expected in zip(ops,reference):
+                         torch.testing.assert_close(actual,expected,rtol=1e-6,atol=1e-6)
++
++    @torch.no_grad()
++    def test_reverse_replay_drops_only_unused_last_rhs(self):
++        n, batch = 4, 2
++        generator = torch.Generator().manual_seed(527)
++        no = _no_helper_torch(n, 'cpu')
++        opts = OptimizationOptions()
++        workspace = stage_eta.ForwardReplayWorkspace()
++
++        def sample(shape):
++            return torch.randn(shape, generator=generator) * .01
++
++        ops = tuple(sample(shape) for shape in ((batch, n, n), (batch,) + (n,) * 4) * 2)
++        for flags in ((False,), (True,), (True, False), (False, True, True), (True, True, False)):
++            with self.subTest(flags=flags):
++                size = 6 * len(flags)
++                e2 = sample((size+1, n, n))
++                e4 = sample((size+1,) + (n,) * 4)
++                weights = sample((21 * len(flags),))
++                # Requesting FSAL forces every stage, as in legacy reverse replay.
++                ref, count, _ = stage_eta._replay(
++                    ops, (e2, e4, weights), flags, no, opts, None, forward=True)
++                self.assertEqual(count, size+1)
++                with patch.object(stage_eta, '_operator_rhs', wraps=stage_eta._operator_rhs) as rhs:
++                    actual, calls = replay_eta_packet(
++                        ops, (e2[:-1], e4[:-1], weights), flags, no, optimizations=opts,
++                        _workspace=workspace)
++                self.assertEqual(calls, size)
++                self.assertEqual(rhs.call_count, size)
++                legacy, _ = replay_eta_packet(ops, (e2, e4, weights), flags, no, optimizations=opts)
++                for v, old, expected in zip(actual, legacy, ref):
++                    torch.testing.assert_close(v, expected, rtol=0, atol=0)
++                    torch.testing.assert_close(old, expected, rtol=0, atol=0)
++                ops = actual
++
++    @torch.no_grad()
++    def test_reverse_endpoint_trial_preserves_anchored_packets_and_retries(self):
++        n = 4
++        masks = (_ex_helper_torch(n, 'cpu'), _no_helper_torch(n, 'cpu'))
++        generator = torch.Generator().manual_seed(934)
++        h = tuple(torch.randn(shape, generator=generator) * .4
++                  for shape in ((n, n), (n,) * 4))
++        config = OptimizationOptions()
++        self.assertFalse(stage_eta._use_fast_forward_controller(h, config))
++
++        def snapshot(value):
++            return value.shape, value.dtype, value.contiguous().numpy().tobytes()
++
++        def run(step, delta, limit, enable):
++            packets = []
++
++            def emit(payload, flags, final):
++                packets.append((tuple(map(snapshot, payload)), flags, final))
++
++            # Override only the shape/device gate. Use real inverse H, error
++            # control and RK arithmetic, including the forced rejection.
++            with patch.object(stage_eta, '_use_fast_forward_controller', return_value=enable), \
++                 patch.object(stage_eta, '_forward_endpoint_trial', wraps=stage_eta._forward_endpoint_trial) as trial:
++                last_dt, nfe = produce_eta_interval(h, masks, delta, step, rtol=1e-7, atol=1e-7,
++                    optimizations=config, emit=emit, max_attempts=limit)
++            return (snapshot(last_dt), nfe, packets), trial.call_count
++
++        cases = ((None, .001, 'first'), (1., .001, 'accept'), (.15, .15, 'reject'),
++                 (.001, .02, 'subdivide'), (.01, .01, 'accept'))
++        for limit in (1, 3):
++            for dt, delta, path in cases:
++                with self.subTest(limit=limit, dt=dt, delta=delta):
++                    step = None if dt is None else torch.tensor(dt, dtype=torch.float64)
++                    expected, generic_trials = run(step, delta, limit, False)
++                    actual, fast_trials = run(step, delta, limit, True)
++                    self.assertEqual(generic_trials, 0)
++                    self.assertEqual(fast_trials, int(path in ('accept', 'reject')))
++                    self.assertEqual(actual, expected)
++                    flags = [f for _, decisions, _ in actual[2] for f in decisions]
++                    self.assertEqual(actual[1], 1 + int(dt is None) + 6 * len(flags))
++                    if path == 'reject':
++                        self.assertFalse(flags[0])
++                        self.assertTrue(flags[-1])
++                    elif path == 'accept':
++                        self.assertEqual(flags, [True])
++                    elif path == 'subdivide':
++                        self.assertGreater(sum(flags), 1)
++
++    @torch.no_grad()
++    def test_recomputed_h_preserves_retries_and_endpoint_derivatives(self):
++        from flow_imb_optimized.pipeline import _make_interval_solver
++
++        def run(enable, proposed, delta):
++            key = ('recompute_h', 'cpu')
++            initial = (torch.ones(4), torch.ones(16))
++            dt = {key: torch.tensor(proposed, dtype=torch.float64)}
++            derivatives = {key: -20 * torch.cat(initial)}
++            hits = {'recompute_h': 0}
++            solve = _make_interval_solver(solver='dopri5', substeps=1, ode_backend='lowmem',
++                ode_error_control='hamiltonian', rtol=1e-6, atol=1e-8,
++                optimization_settings=OptimizationOptions(), check_operator_finite=False,
++                solves={'recompute_h': 0}, previous_first_steps=dt, previous_derivatives=derivatives,
++                derivative_cache_hits=hits)
++            calls = 0
++
++            def decay(t, state):
++                nonlocal calls
++                calls += 1
++                return tuple(-20 * v for v in state)
++
++            with patch.object(stage_eta, '_use_fast_forward_controller', return_value=enable), \
++                 patch.object(stage_eta, '_forward_endpoint_trial', wraps=stage_eta._forward_endpoint_trial) as trial:
++                endpoint = solve(decay, initial, delta, 'recompute_h')
++            self.assertEqual(hits['recompute_h'], 1)
++            state = (*endpoint, dt[key], derivatives[key])
++            return (calls, tuple(v.contiguous().numpy().tobytes() for v in state)), trial.call_count
++
++        for proposal, delta in ((.1, .001), (.2, .2), (.001, .02)):
++            expected, _ = run(False, proposal, delta)
++            actual, fast_calls = run(True, proposal, delta)
++            self.assertEqual(actual, expected)
++            self.assertEqual(fast_calls, int(proposal >= delta))
++            if delta == .2:
++                self.assertGreater(actual[0], 6)
+ 
+     @torch.no_grad()
+     def test_forward_endpoint_controller_accept_reject_and_subdivide(self):
+--- a/diagnostics/n49_forward_opt_20261203/bench.py
++++ b/diagnostics/n49_forward_opt_20261203/bench.py
+@@ -191,7 +191,9 @@
+             and hits.get("forward_joint") == ranks * (steps - 1),
+         )
+     if r["kind"] == "shared_eta":
+-        expected_o = 6 * r["trials"] + r["packets"]
++        # Legacy runs also evaluated one unused operator derivative per packet.
++        endpoint_rhs = data["reverse_eta_metrics"].get("replay_endpoint_rhs", True)
++        expected_o = 6 * r["trials"] + (r["packets"] if endpoint_rhs else 0)
+         checks.update(
+             reverse_h=r["controller_nfe"] == nfe["backward_eta_h"] == 6 * r["trials"] + steps + 1,
+             reverse_o=r["o_by_rank"] == [expected_o] * ranks

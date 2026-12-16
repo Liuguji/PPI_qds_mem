@@ -1,0 +1,30 @@
+--- a/flow_imb_optimized/pipeline.py
++++ b/flow_imb_optimized/pipeline.py
+@@ -924,6 +924,8 @@
+                 elapsed_s=time.perf_counter() - started))
+     del forward_operator_states
+     if optimization_settings.release_forward_state:
++        H2, H4 = H2.clone(), H4.clone()
++        owner_h2 = owner_h4 = None
+         del forward_states, forward_rhs
+ 
+     # 【阶段 5：反向计划与资源限额】CPU 保存少量 H，GPU 按需重建局部稠密轨迹。
+@@ -1586,6 +1588,7 @@
+                 # is an optional diagnostic; the next step is re-anchored
+                 # from segment again.
+                 local_operators = result[2:]
++                operator_states[rank] = list(local_operators)
+                 del result
+             operator_states[rank] = list(local_operators)
+             compute_end.record(stream)
+--- a/flow_imb_optimized/ode_lowmem.py
++++ b/flow_imb_optimized/ode_lowmem.py
+@@ -273,6 +273,8 @@
+         # while evaluating the next stage or constructing its error scale.
+         if config.release_stage_rhs:
+             del f
++        if i < stages - 2:
++            del yi
+     h_sizes = getattr(func, '_h_error_sizes', None)
+     h_only = bool(config.h_only_error and config.h_only_vector and stage_major and h_sizes)
+     if h_only:

@@ -1,0 +1,220 @@
+{
+  "entrypoint": "flow_imb_memory_study.flow_imb_memory_pipeline",
+  "extracted_at": "2026-10-13T08:15:18Z",
+  "git_head": "c8366ac85146fa92a7611b687b61207d727117d1",
+  "snapshot": "current working tree, including uncommitted source changes",
+  "source_sha256": {
+    "code/core/diag_routines/spinless_fermion copy.py": "66ed43191c5ca7ac729bc8beff2d4d9aea3d14ed242d8b887c7d546699a62187",
+    "code/core/checkpoint_compression.py": "b5f954d22fc2196469b027ab8e0910c7b53df8397a5d4320bc6a2f9d577a9711",
+    "code/core/memory_pipeline_devices.py": "6733b943a252d5a94851786174a32f9a5a701ea8b5c60f9bc56777d03ea45fb0",
+    "code/core/memory_pipeline_scheduling.py": "cda5dd9f20048437f642670b8f6e5d451c6b6237a743d8ffb23ff6a4256b9ede"
+  },
+  "target_sha256": {
+    "torch_flow.py": "4e7511451d61e1ae1ebaf08ca06b1a44e66f4d6d5dc104d9435f57c8241ac3d3",
+    "operators.py": "1a80ff00f092c8bccb1a495d4b2a11c305cf74edd55ef1a1510a95ba9c0b299c",
+    "pipeline.py": "f97ee4347e04414c800f6c85b2d217e786eca498602ee0f4dae845ed25167647",
+    "checkpoint_compression.py": "b5f954d22fc2196469b027ab8e0910c7b53df8397a5d4320bc6a2f9d577a9711",
+    "memory_pipeline_devices.py": "6733b943a252d5a94851786174a32f9a5a701ea8b5c60f9bc56777d03ea45fb0",
+    "memory_pipeline_scheduling.py": "cda5dd9f20048437f642670b8f6e5d451c6b6237a743d8ffb23ff6a4256b9ede"
+  },
+  "records": [
+    {
+      "symbol": "_ex_helper_torch",
+      "occurrence": 1,
+      "source": "code/core/diag_routines/spinless_fermion copy.py",
+      "source_start": 11072,
+      "source_end": 11080,
+      "source_definition": 11073,
+      "target": "torch_flow.py",
+      "target_start": 12,
+      "target_end": 20,
+      "extraction": "verbatim definition; local relative imports adjusted only"
+    },
+    {
+      "symbol": "_no_helper_torch",
+      "occurrence": 1,
+      "source": "code/core/diag_routines/spinless_fermion copy.py",
+      "source_start": 11083,
+      "source_end": 11090,
+      "source_definition": 11084,
+      "target": "torch_flow.py",
+      "target_start": 24,
+      "target_end": 31,
+      "extraction": "verbatim definition; local relative imports adjusted only"
+    },
+    {
+      "symbol": "_extract_diag_torch",
+      "occurrence": 1,
+      "source": "code/core/diag_routines/spinless_fermion copy.py",
+      "source_start": 11093,
+      "source_end": 11100,
+      "source_definition": 11094,
+      "target": "torch_flow.py",
+      "target_start": 35,
+      "target_end": 42,
+      "extraction": "verbatim definition; local relative imports adjusted only"
+    },
+    {
+      "symbol": "_con22_torch",
+      "occurrence": 1,
+      "source": "code/core/diag_routines/spinless_fermion copy.py",
+      "source_start": 11103,
+      "source_end": 11106,
+      "source_definition": 11104,
+      "target": "torch_flow.py",
+      "target_start": 46,
+      "target_end": 49,
+      "extraction": "verbatim definition; local relative imports adjusted only"
+    },
+    {
+      "symbol": "_con42_torch",
+      "occurrence": 1,
+      "source": "code/core/diag_routines/spinless_fermion copy.py",
+      "source_start": 11109,
+      "source_end": 11118,
+      "source_definition": 11110,
+      "target": "torch_flow.py",
+      "target_start": 53,
+      "target_end": 62,
+      "extraction": "verbatim definition; local relative imports adjusted only"
+    },
+    {
+      "symbol": "_con24_torch",
+      "occurrence": 1,
+      "source": "code/core/diag_routines/spinless_fermion copy.py",
+      "source_start": 11121,
+      "source_end": 11124,
+      "source_definition": 11122,
+      "target": "torch_flow.py",
+      "target_start": 66,
+      "target_end": 69,
+      "extraction": "verbatim definition; local relative imports adjusted only"
+    },
+    {
+      "symbol": "_build_eta_torch",
+      "occurrence": 1,
+      "source": "code/core/diag_routines/spinless_fermion copy.py",
+      "source_start": 9008,
+      "source_end": 9014,
+      "source_definition": 9009,
+      "target": "torch_flow.py",
+      "target_start": 73,
+      "target_end": 79,
+      "extraction": "verbatim definition; local relative imports adjusted only"
+    },
+    {
+      "symbol": "_time_evolve_memory_batch_real",
+      "occurrence": 1,
+      "source": "code/core/diag_routines/spinless_fermion copy.py",
+      "source_start": 11445,
+      "source_end": 11493,
+      "source_definition": 11446,
+      "target": "operators.py",
+      "target_start": 12,
+      "target_end": 60,
+      "extraction": "verbatim definition; local relative imports adjusted only"
+    },
+    {
+      "symbol": "_memory_batch_cdw_contribution",
+      "occurrence": 1,
+      "source": "code/core/diag_routines/spinless_fermion copy.py",
+      "source_start": 11496,
+      "source_end": 11515,
+      "source_definition": 11497,
+      "target": "operators.py",
+      "target_start": 64,
+      "target_end": 83,
+      "extraction": "verbatim definition; local relative imports adjusted only"
+    },
+    {
+      "symbol": "_init_flow_imb_memory_gpu_state",
+      "occurrence": 1,
+      "source": "code/core/diag_routines/spinless_fermion copy.py",
+      "source_start": 11518,
+      "source_end": 11564,
+      "source_definition": 11519,
+      "target": "operators.py",
+      "target_start": 87,
+      "target_end": 133,
+      "extraction": "verbatim definition; local relative imports adjusted only"
+    },
+    {
+      "symbol": "_make_flow_gpu_batch",
+      "occurrence": 1,
+      "source": "code/core/diag_routines/spinless_fermion copy.py",
+      "source_start": 11567,
+      "source_end": 11577,
+      "source_definition": 11568,
+      "target": "operators.py",
+      "target_start": 137,
+      "target_end": 147,
+      "extraction": "verbatim definition; local relative imports adjusted only"
+    },
+    {
+      "symbol": "_FlowOperatorNonFiniteError",
+      "occurrence": 1,
+      "source": "code/core/diag_routines/spinless_fermion copy.py",
+      "source_start": 44,
+      "source_end": 45,
+      "source_definition": 44,
+      "target": "pipeline.py",
+      "target_start": 28,
+      "target_end": 29,
+      "extraction": "verbatim definition; local relative imports adjusted only"
+    },
+    {
+      "symbol": "flow_imb_memory_pipeline",
+      "occurrence": 1,
+      "source": "code/core/diag_routines/spinless_fermion copy.py",
+      "source_start": 11580,
+      "source_end": 13627,
+      "source_definition": 11581,
+      "target": "pipeline.py",
+      "target_start": 33,
+      "target_end": 2080,
+      "extraction": "verbatim definition; local relative imports adjusted only"
+    },
+    {
+      "symbol": "flow_imb_memory_pipeline",
+      "occurrence": 2,
+      "source": "code/core/diag_routines/spinless_fermion copy.py",
+      "source_start": 13637,
+      "source_end": 13661,
+      "source_definition": 13639,
+      "target": "pipeline.py",
+      "target_start": 2087,
+      "target_end": 2111,
+      "extraction": "verbatim definition; local relative imports adjusted only"
+    },
+    {
+      "symbol": "(whole module)",
+      "source": "code/core/checkpoint_compression.py",
+      "source_start": 1,
+      "source_end": 782,
+      "target": "checkpoint_compression.py",
+      "target_start": 1,
+      "target_end": 782,
+      "extraction": "byte-identical whole module"
+    },
+    {
+      "symbol": "(whole module)",
+      "source": "code/core/memory_pipeline_devices.py",
+      "source_start": 1,
+      "source_end": 136,
+      "target": "memory_pipeline_devices.py",
+      "target_start": 1,
+      "target_end": 136,
+      "extraction": "byte-identical whole module"
+    },
+    {
+      "symbol": "(whole module)",
+      "source": "code/core/memory_pipeline_scheduling.py",
+      "source_start": 1,
+      "source_end": 256,
+      "target": "memory_pipeline_scheduling.py",
+      "target_start": 1,
+      "target_end": 256,
+      "extraction": "byte-identical whole module"
+    }
+  ]
+}

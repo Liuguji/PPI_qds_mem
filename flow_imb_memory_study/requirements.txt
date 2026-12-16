@@ -1,0 +1,6 @@
+# 第三方依赖不是项目源码，没有复制到学习目录。完整流水线要求 CUDA 版 PyTorch。
+numpy
+torch
+torchdiffeq
+# 可选：自动检测可用 CPU 内存预算；没有 psutil 时原逻辑会回退。
+psutil

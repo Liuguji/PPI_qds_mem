@@ -1,0 +1,157 @@
+--- a/flow_imb_optimized/stage_eta.py
++++ b/flow_imb_optimized/stage_eta.py
+@@ -1,4 +1,7 @@
+ """DOPRI5 H-only stage production and O-only replay for flow intervals."""
++from functools import lru_cache
++import math
++from types import SimpleNamespace
+ from typing import NamedTuple
+ 
+ import torch
+@@ -105,6 +108,61 @@
+     return endpoint, ForwardEtaHistory(meta['last_dt'], meta['accepted_f1'], rhs.fsal_eta), rhs.nfe
+ 
+ 
++_TUNED_FORWARD_OPTIONS = OptimizationOptions()
++
++
++def _use_fast_forward_controller(h, config):
++    """The validated memory envelope is the four-GPU solver's 49-site FP32 model."""
++    return (config == _TUNED_FORWARD_OPTIONS and len(h) == 2 and h[0].is_cuda
++            and h[0].dtype == h[1].dtype == torch.float32 and h[0].device == h[1].device
++            and h[0].shape == (49, 49) and h[1].shape == (49, 49, 49, 49)
++            and not torch.is_autocast_enabled() and not torch.backends.cuda.matmul.allow_tf32)
++
++
++@lru_cache(maxsize=16)
++def _forward_trial_constants(device, dtype, stream_id, rtol, atol):
++    """Immutable DOPRI5 tensors initialized on, and reused by, one CUDA stream."""
++    from torchdiffeq._impl.dopri5 import Dopri5Solver
++    tab = Dopri5Solver.tableau
++    tableau = type(tab)(tab.alpha.to(device, dtype), [b.to(device, dtype) for b in tab.beta],
++                        tab.c_sol.to(device, dtype), tab.c_error.to(device, dtype))
++    scalars = torch.tensor([0., rtol, atol, .9, 10., .2], dtype=torch.float64, device=device)
++    return tableau, scalars.unbind()
++
++
++def _forward_endpoint_trial(rhs, h, delta, rtol, atol, config, initial_f0):
++    """One real DOPRI5 trial, clipped to the sole prescribed endpoint."""
++    from torchdiffeq._impl.misc import _optimal_step_size
++    device = h[0].device
++    stream_id = torch.cuda.current_stream(device).cuda_stream if device.type == 'cuda' else None
++    table, (zero, rt, at, safety, ifactor, dfactor) = _forward_trial_constants(
++        device, h[0].dtype, stream_id, rtol, atol)
++    dt = torch.tensor(delta, dtype=torch.float64, device=device)
++    flat = torch.cat([v.reshape(-1) for v in h])
++    if initial_f0.shape != flat.shape or initial_f0.device != device or initial_f0.dtype != flat.dtype:
++        raise ValueError('initial_f0 must match the flat state shape, dtype and device')
++    assert torch.isfinite(flat).all(), 'non-finite values in forward H'
++    shapes = tuple(v.shape for v in h)
++    norm = ode._HamiltonianNorm(shapes, None)
++    norm.chunk_elements = ode._ERROR_CHUNK_ELEMENTS
++    func = SimpleNamespace(_forward_eta_controller=True, _h_error_sizes=norm.sizes,
++                           _out_forward=ode._TupleRHSOut(rhs, shapes))
++    rhs.begin_trial(dt.to(flat.dtype), table.beta)
++    y1, f1, error, stages = ode._rk_step(func, flat, initial_f0, zero, dt, dt, table, config)
++    del stages
++    ratio = ode._hamiltonian_error_ratio(error, rt, at, flat, y1, norm)
++    accepted = bool(ratio <= 1)
++    if accepted:
++        rhs.callback_accept_step(zero, h, dt)
++    else:
++        rhs.callback_reject_step(zero, h, dt)
++    next_dt = _optimal_step_size(dt, ratio, safety, ifactor, dfactor, 5).clamp(0, float('inf'))
++    if accepted:
++        return (ode._TupleRHSOut._flat_views(y1, shapes),
++                dict(last_dt=next_dt.detach(), accepted_f1=f1.detach().clone())), None
++    return None, next_dt
++
++
+ def _solve_eta_h(rhs, h, delta, first_step, rtol, atol, optimizations, *, initial_f0=None):
+     if type(rhs.max_attempts) is not int or rhs.max_attempts < 1:
+         raise ValueError('max_attempts must be a positive integer')
+@@ -112,8 +170,26 @@
+     if not (config.stage_major_k and config.rk_gemv and config.h_only_error
+             and config.endpoint_output and config.endpoint_shortcut and config.skip_unused_interpolation):
+         raise ValueError('Stage eta requires stage-major RK reductions and H-controlled endpoint solves')
++    max_steps = 10000
++    rhs._forward_eta_controller = not rhs.reverse and _use_fast_forward_controller(h, config)
++    if (rhs._forward_eta_controller and first_step is not None and initial_f0 is not None
++            and isinstance(rtol, (float, int)) and isinstance(atol, (float, int))
++            and math.isfinite(delta) and delta > 0):
++        suggestion = float(first_step)
++        if math.isfinite(suggestion) and suggestion >= delta:
++            # torchdiffeq normally clips the proposed step to the endpoint here.
++            # On rejection the trial already emitted its decision. Resume with
++            # the original state and FSAL, and its *new* suggested step.
++            result, first_step = _forward_endpoint_trial(rhs, h, delta, rtol, atol,
++                                                        config, initial_f0)
++            if result is not None:
++                # The trial frame has released its RK workspace before packet
++                # assembly and the overlapping peer copies allocate storage.
++                rhs.flush(final=True)
++                return result
++            max_steps -= 1
+     times = torch.tensor([0., delta], device=h[0].device, dtype=torch.float64)
+-    opts = {'norm': ode.hamiltonian_norm, 'step_t': times[1:], 'max_num_steps': 10000}
++    opts = {'norm': ode.hamiltonian_norm, 'step_t': times[1:], 'max_num_steps': max_steps}
+     if first_step is not None:
+         opts['first_step'] = first_step
+     endpoint, metadata = ode.solve_endpoint(rhs, h, times, rtol=rtol, atol=atol, options=opts,
+--- a/flow_imb_optimized/ode_lowmem.py
++++ b/flow_imb_optimized/ode_lowmem.py
+@@ -33,6 +33,7 @@
+     def __init__(self, shapes, original_norm):
+         self.sizes = tuple(shape.numel() for shape in shapes[:2])
+         self.original_norm = original_norm
++        self.chunk_elements = _H_ERROR_CHUNK_ELEMENTS
+ 
+     def __call__(self, flat):
+         # Initial-step selection and general fallback retain the original norm.
+@@ -57,8 +58,8 @@
+     roots = []
+     for size in norm.sizes:
+         scaled = None
+-        for offset in range(0, size, _H_ERROR_CHUNK_ELEMENTS):
+-            left, right = start + offset, start + min(offset + _H_ERROR_CHUNK_ELEMENTS, size)
++        for offset in range(0, size, norm.chunk_elements):
++            left, right = start + offset, start + min(offset + norm.chunk_elements, size)
+             rt = rtol if rtol.numel() == 1 else rtol[left:right]
+             at = atol if atol.numel() == 1 else atol[left:right]
+             error_tol = at + rt * torch.maximum(y0_h[left:right].abs(), y1_h[left:right].abs())
+@@ -244,8 +245,13 @@
+         k = torch.empty(*f0.shape, stages, dtype=y0.dtype, device=y0.device)
+         k[..., 0].copy_(f0)
+         f1 = None
++    autonomous_eta = getattr(func, '_forward_eta_controller', False)
+     for i, (alpha, beta) in enumerate(zip(tableau.alpha, tableau.beta)):
+-        if alpha == 1.:
++        # The forward stage-eta RHS depends only on H. A CUDA boolean read to
++        # select the unused stage time would synchronize the producer six times.
++        if autonomous_eta:
++            ti, perturb = t0, Perturb.NONE
++        elif alpha == 1.:
+             ti, perturb = t1, Perturb.PREV
+         else:
+             ti, perturb = t0 + alpha * dt, Perturb.NONE
+@@ -499,6 +505,9 @@
+         func, y0, t, rtol, atol, method, options, None, ode.SOLVERS)
+     if on_rk_trial is not None:
+         func._on_rk_trial = on_rk_trial
++    forward_eta = bool(autonomous and getattr(original_func, '_forward_eta_controller', False))
++    if forward_eta:
++        func._forward_eta_controller = True
+     if initial_f0 is not None:
+         if (initial_f0.shape != flat.shape or initial_f0.dtype != flat.dtype
+                 or initial_f0.device != flat.device):
+@@ -514,6 +523,10 @@
+         func._candidate_joint_trial = original_func.replay_trial
+     if use_h_only:
+         opts['norm'] = _HamiltonianNorm(shapes, opts['norm'])
++        if forward_eta:
++            # Elementwise normalization may be batched more broadly; the final
++            # RMS still reduces the same complete contiguous tensor in one call.
++            opts['norm'].chunk_elements = _ERROR_CHUNK_ELEMENTS
+         func._h_error_sizes = tuple(shape.numel() for shape in shapes[:2])
+     solver = ode.SOLVERS[method](func=func, y0=flat, rtol=rtol, atol=atol, **opts)
+     if not config.endpoint_output:
