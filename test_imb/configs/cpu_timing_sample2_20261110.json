@@ -1,0 +1,3488 @@
+{
+  "design_schema_version": 7,
+  "plan_id": "cpu_timing_sample2_20261110",
+  "status": "design_only",
+  "created_date": "2026-11-10",
+  "timezone": "Asia/Shanghai",
+  "purpose": "CPU timing-only study of four potential families at d=1 over all six scales, measuring H plus the first min(n,2) complete site operators (n=4 keeps all four sites). Returned-state NaNs are replaced with zero under an explicit timing protocol; correctness certification and future GPU work are deferred.",
+  "execution_contract": {
+    "executable": false,
+    "compatible_with_run_cpu_paper_suite_schema": false,
+    "queued": false,
+    "numeric_experiments_started": false,
+    "notes": "Design-only timing data. No runner, numerical code, job or historical record is changed by this file. Implement the specified protocol-qualified identity, endpoint handling, status recording and persistent budgets before execution.",
+    "input_hash_policy": "Generate shared H2/H4, onsite vector, initial state, grid policy and site list artifacts first; record real SHA256 values then. Null hashes here mean not generated, not verified.",
+    "history_policy": "All eight legacy registrations are historical_stage_subset candidates pending audit. Extract recorded H plus selected complete site totals; keep new-protocol solver/worker wall fields null. Linear is reuse-only. Missing or incompatible evidence is history_resolution_needed and never authorizes a silent fallback run. Actual new/accepted-subset counts remain null.",
+    "case_id_policy": "Retain original M physical-model case IDs but require protocol_id in every run/result/cache/reuse identity. A legacy same-ID result has different scope/endpoint policy and must not be treated as an exact current-protocol run.",
+    "deadline_policy": "The user-requested two-week campaign replaces unlimited wall-clock waiting. Runnable cases inherit one shared 100-hour group window; there is no per-scale reset or independent case cap. max_steps and max_flow_time remain null within that finite wall budget.",
+    "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+    "current_accuracy_validation": "not_run_by_design; no numerical-accuracy, reference-solver or CPU/GPU agreement gate blocks CPU timing."
+  },
+  "defaults": {
+    "dim": 2,
+    "J": 1.0,
+    "delta": 0.1,
+    "t": 10.0,
+    "seed": null,
+    "h_dtype": "float32",
+    "forward_operator_dtype": "float32",
+    "time_evolution_dtype": "complex64",
+    "reverse_operator_dtype": "complex64",
+    "h_rtol": 1e-06,
+    "h_atol": 1e-06,
+    "o_rtol": 1e-06,
+    "o_atol": 1e-06,
+    "cutoff": 0.001,
+    "boundary": "existing_2d_open_boundary",
+    "indexing": "row-major: i=row*L+col, row,col in 0..L-1",
+    "initial_state": "CDW: even flattened site indices occupied, odd indices empty",
+    "imbalance_normalization": "2/n; odd-n initial imbalance is (n+1)/n",
+    "grid": {
+      "name": "G0",
+      "points": 10000,
+      "initial_zero": true,
+      "log10_min": -3.0,
+      "log10_max": 3.0,
+      "construction": "[0.0] + logspace(-3, 3, 9999)",
+      "host_dtype": "float64"
+    },
+    "convergence": {
+      "criterion": "H2_offdiag_max <= cutoff on the current returned-endpoint state, after any recorded NaN-to-zero repair",
+      "record_H4_residual": false,
+      "until_converged": true,
+      "extension_step": 0.1,
+      "max_steps": null,
+      "max_flow_time": null,
+      "wall_timeout_s": null,
+      "wall_timeout_policy": "inherit_group_remaining_budget",
+      "wall_timeout_source": "parameter_group.budget.deadline; additionally bounded by campaign compute deadline",
+      "null_wall_timeout_semantics": "There is no independent per-case or per-n wall cap. A runnable case inherits its fixed-parameter group remaining budget and the campaign deadline; null does not mean unlimited wall time. Linear is historical-reuse-only and has no new worker budget.",
+      "until_converged_scope": "Within inherited group/campaign wall budgets, continue until the current-state H2 cutoff is met and requested operator work completes. A repaired H trajectory must not be certified as original H convergence.",
+      "on_wall_budget_exhaustion": "budget_exhausted; never relabel a scheduling budget stop as failed or not_converged",
+      "h4_diagnostic_policy": "Optional single diagnostic at the end, outside acceptance criteria; do not calculate heavy H4 residuals at every step.",
+      "on_nan_returned_state": "Apply nan_policy at allowed returned endpoints and continue; NaN repair alone does not fail or skip the group.",
+      "on_inf_computational_state": "Record inf_detected and terminate the case; do not replace Inf.",
+      "on_solver_exception": "Record solver_error and terminate without retry; a thrown solver exception is not a returned endpoint available for repair."
+    },
+    "cpu": {
+      "backend": "jax_cpu",
+      "solver": "jax_odeint_dopri5",
+      "operator_h_mode": "fixed_left_endpoint",
+      "physical_cores": 64,
+      "site_execution": "serial",
+      "optimizations": {
+        "checkpoint": false,
+        "compression": false,
+        "parallel_sites": false,
+        "pipeline": false
+      }
+    },
+    "workload": {
+      "policy_id": "cpu_timing_first_min_n_2_sites",
+      "site_selection": "list(range(min(n,2)))",
+      "maximum_requested_site_count": 2,
+      "n_eq_4": {
+        "sites_scope": "full_sites",
+        "sites": [
+          0,
+          1,
+          2,
+          3
+        ]
+      },
+      "n_ge_9": {
+        "sites_scope": "sample2",
+        "sites": [
+          0,
+          1
+        ]
+      },
+      "sample2_is_formal_measurement": true,
+      "stage_requirement": "Complete the H stopping criterion under the active NaN policy, then every requested site completes forward flow, physical evolution, backward flow and density extraction.",
+      "global_imbalance_for_sample2": null,
+      "estimated_full_time_is_not_measured": true
+    },
+    "repeat_policy": {
+      "per_case": 1,
+      "semantics": "One timing target per physical input and protocol. Audited historical stage subsets are separate evidence, not fresh measurements. Seed=42 and q0 identify representative inputs, not repeats.",
+      "reporting": "Do not claim repeated-timing variance or confidence intervals from a single measurement.",
+      "extra_repeats": "Not scheduled by this design."
+    },
+    "timing": {
+      "primary": "solver_wall_s_with_synchronization",
+      "stage_metric": "stage_sum_s = H_s + sum(total_s for each completed requested site)",
+      "budget_metric": "worker_wall_s, reported separately from solver_wall_s and stage_sum_s; group wall accounting also includes dispatch and cleanup",
+      "synchronization": "Synchronize relevant device computations before stopping stage/solver timers even on the CPU backend.",
+      "nan_handling_cost": "NaN detection and repair time remains included in solver/stage/worker times. Record separate detection/repair durations when feasible, but never subtract them from totals.",
+      "first_process_measurement": "Retain first-use compilation; record import/setup separately where feasible.",
+      "cache_policy": "Record compiler cache settings and hits. Do not claim cold-cache behavior merely from a fresh process.",
+      "warm_start": "No additional warm-start or timing-repeat series is scheduled.",
+      "historical_subsets": "Historical stage_sum_s is derived from recorded H and selected site total_s values. Current-protocol solver_wall_s and worker_wall_s remain null for that derived record."
+    },
+    "resource_policy": {
+      "memory_fraction": 0.7,
+      "memory_max_gib": 350,
+      "sample_interval_s": 0.5,
+      "resource_rejection": "Record terminal resource rejection, skip remaining larger scales of the same fixed-parameter group, and consider the next group within its own remaining group and campaign budgets. Do not silently reduce sites or alter parameters/tolerances."
+    },
+    "random_seed": 42,
+    "seed_policy": "Only random uses seed=42. Linear, curved and QPgolden are deterministic for their explicit model parameters and use seed=null.",
+    "curvature_ratio": 0.5,
+    "curvature_parameter_policy": "For curved only: kappa is the ratio of the quadratic and linear terms at site n-1; x=kappa*d*n*n/(n-1). The raw x is derived separately for each n and d.",
+    "qp_phase_id": "q0",
+    "qp_phases": {
+      "q0": {
+        "row": 0.0,
+        "col": 0.0,
+        "exact": [
+          "0",
+          "0"
+        ]
+      }
+    },
+    "parameter_scope": "Curvature defaults apply only to curved; QP phases apply only to QPgolden. Unused per-case parameters are null, with linear x=0.",
+    "estimation_policy": {
+      "eligible_scope": "sample2",
+      "required_completed_sites": [
+        0,
+        1
+      ],
+      "required_site_count": 2,
+      "require_complete_requested_roundtrips_and_density": true,
+      "require_stop_criterion_met": true,
+      "require_original_h_converged": true,
+      "require_no_nan_repairs_anywhere": true,
+      "eligible_fresh_status": "timing_completed_unmodified",
+      "formula": "H_s + site0_s + (n-1)*mean(site1_s)",
+      "target_metric": "original_algorithm_estimated_full_stage_sum_s",
+      "n4_policy": "All four sites are directly measured; do not extrapolate.",
+      "insufficient_sites_or_any_repair": "original_algorithm_estimated_full_stage_sum_s=null; retain measured partial or sanitized timing only",
+      "historical_subset_policy": "An optional derived estimate requires a verified unmodified historical source, complete selected sites and original H convergence. Label it historical-derived and exclude new NaN-protocol overhead; do not present it as a fresh measurement.",
+      "sensitivity_low": "H_s + site0_s + (n-1)*min(site1_s)",
+      "sensitivity_high": "H_s + site0_s + (n-1)*max(site1_s)",
+      "sensitivity_is_confidence_interval": false,
+      "h_counted_once": true,
+      "first_site_compilation_counted_once": true,
+      "forbidden": "Do not multiply total two-site wall time by n/2, equate backward/forward costs, invent missing global observables, or extrapolate sanitized timings as original-algorithm full work."
+    },
+    "d": 1.0
+  },
+  "layout_definitions": {
+    "linear": {
+      "d_semantics": "onsite gradient per flattened index",
+      "onsite": "numpy.arange(n,dtype=numpy.float32)*d (retain the existing FP32 construction)",
+      "nominal_span": "(n-1)*d",
+      "note": "d is the slope along the flattened index. Equal d across potential families does not equalize onsite span; this is a physical-model parameter scan."
+    },
+    "random": {
+      "d_semantics": "uniform disorder half-width",
+      "onsite": "numpy.random.RandomState(seed).uniform(-d,d,n).astype(float32)",
+      "nominal_support_span": "2*d",
+      "note": "Persist the actual CPU input vector and its real artifact hash; do not independently rebuild a supposedly identical input from seed alone."
+    },
+    "curved": {
+      "status": "planned_only_in_unified_builder",
+      "onsite": "i=numpy.arange(n,dtype=numpy.float64); (d*i+x*(i/n)**2).astype(numpy.float32)",
+      "existing_core_formula": "h_i=d*i+x*(i/n)**2",
+      "curvature_ratio_definition": "kappa = quadratic_term_at_i_n_minus_1 / linear_term_at_i_n_minus_1",
+      "x_derivation": "x=kappa*d*n*n/(n-1)",
+      "equivalent_formula": "h_i=d*i+kappa*d*i*i/(n-1)",
+      "main_curvature_ratio": 0.5,
+      "nominal_span": "(1+kappa)*d*(n-1)",
+      "note": "Use the existing curved formula only at d=1 and selected relative curvature kappa=.5. No curvature or strength sweep is scheduled."
+    },
+    "QPgolden": {
+      "status": "planned_only_in_unified_builder",
+      "dimension": 2,
+      "coordinate_mapping": "i=row*L+col",
+      "golden_ratio": "(1+sqrt(5))/2",
+      "silver_ratio": "1+sqrt(2)",
+      "onsite": "h[row,col]=d*(cos(2*pi*row/golden_ratio+phase_row)+cos(2*pi*col/silver_ratio+phase_col)); construct in float64, flatten in C order, cast once to float32",
+      "d_semantics": "amplitude of each directional cosine term",
+      "theoretical_value_bounds": [
+        "-2*d",
+        "2*d"
+      ],
+      "nominal_support_width": "4*d (finite-lattice realized span may be smaller)",
+      "main_phase_id": "q0",
+      "phase_registry": {
+        "q0": {
+          "row": 0.0,
+          "col": 0.0,
+          "exact": [
+            "0",
+            "0"
+          ]
+        }
+      },
+      "rng": "none: phase_row and phase_col are explicit inputs",
+      "note": "Use the two-dimensional core.init.Hinit formula, including the silver-ratio frequency in the second direction, but construct the selected q0 input explicitly without the old random phase generator."
+    }
+  },
+  "comparison_contract": {
+    "scope": "CPU timing-only under protocol_id=cpu_timing_sample2_nan_zero_v1",
+    "primary_metric": "solver_wall_s_with_synchronization",
+    "stage_metric": "H_s + sum(requested complete site total_s)",
+    "budget_wall_separate": true,
+    "scope_policy": "n=4 requests all four sites; every other planned n requests sites 0..1 and is sample2.",
+    "cross_layout_amplitude": "d=1 has family-specific meaning: linear gradient, curved linear coefficient, random half-width, and QP directional amplitude. Equal d is not equal realized onsite width.",
+    "seed_and_phase_policy": "One random seed=42 and one QP phase pair q0; no ensemble or repeated-timing uncertainty estimate.",
+    "sanitized_reporting": "Separate unmodified, sanitized and historical-derived series. Sanitized records do not establish original-algorithm full timing, full-work estimates or GPU speed ratios.",
+    "historical_reporting": "Historical stage subsets are derived timing evidence, not new-protocol solver/worker wall measurements. Do not silently substitute their original whole-run wall time.",
+    "full_work_estimates": "Only eligible complete unmodified two-site evidence may produce a secondary labelled original-algorithm full-stage estimate. n=4 is directly measured.",
+    "numerical_validation": "not_run_by_design",
+    "historical_memory_scope": "Historical full-run RSS belongs to its original site scope. It is not a measured two-site peak; current-scope peak RSS remains null for historical stage-subset records."
+  },
+  "implementation_gaps": [
+    {
+      "id": "design_not_runner",
+      "description": "This JSON does not use the current executable suite schema; runners need explicit mapping and validation."
+    },
+    {
+      "id": "shared_inputs",
+      "description": "Shared input artifacts and real hashes have not been generated; independently rebuilding by seed alone does not satisfy the final input audit."
+    },
+    {
+      "id": "four_potential_builder",
+      "description": "The current CPU baseline builder must support curved and 2D QPgolden with explicit per-case x and q0 phases, preserving the specified formula, tensor shapes and dtypes. No GPU implementation is a prerequisite for this CPU campaign."
+    },
+    {
+      "id": "deterministic_phase_inputs",
+      "description": "Use the explicit QP q0 phases and persist the generated CPU input array; do not rely on call-dependent global RNG phase generation."
+    },
+    {
+      "id": "grouped_queue_not_implemented",
+      "description": "Existing runners do not implement this protocol-qualified 24-target schedule, two-site scopes, returned-endpoint NaN replacement, separate timing outcomes, historical stage subsets and persistent group budgets. The JSON is not executable."
+    },
+    {
+      "id": "timing_nan_protocol_not_implemented",
+      "description": "Existing finite-state guards and measurement schemas must be adapted to the declared endpoint-only NaN policy and unmodified/sanitized/derived timing identities; Inf and solver exceptions remain terminal. No numerical implementation is changed in this design update."
+    }
+  ],
+  "execution_order_design": [
+    "Persist immutable campaign t0 when formal preparation begins. Within 24h perform minimal CPU readiness and input/device/shape/dtype checks and audit eight historical stage-subset candidates; numerical accuracy validation is not run by design.",
+    "Review linear six-scale history in reuse-only mode. Extract H plus first min(n,2) complete site totals and label accepted evidence historical_stage_subset; never substitute old whole-run worker wall or silently launch a linear fallback.",
+    "Activate curved, QPgolden and random in that order, each inside one original 100h group window capped by t0+324h. Keep all n=4,9,16,25,36,49; each new scale inherits the same remaining budget.",
+    "Every fresh case requests sites range(min(n,2)). Preserve the normal RHS and solver path; repair allowed returned-endpoint/physical-output/density NaNs only, count them and continue. Inf or a thrown solver exception remains terminal; do not retry.",
+    "When all requested stages finish, classify zero repairs as timing_completed_unmodified or any repairs as timing_completed_sanitized. Both advance this timing-only group. Accepted historical_stage_subset evidence also advances the group without becoming a new-protocol full-wall measurement.",
+    "On input/device/shape/dtype, Inf, solver/runtime or resource failure, skip larger same-group scales as skipped_after_group_failure. On wall-budget exhaustion use budget_exhausted and skipped_after_group_budget instead; a NaN repair alone never triggers either failure status.",
+    "Include NaN handling in all applicable totals and separate solver_wall_s, stage_sum_s and worker_wall_s. Report the unmodified prefix of repaired runs and prohibit original-algorithm full-work estimates from them.",
+    "At t0+324h stop the numerical queue and enter the 12h reporting window. Preserve clocks and ledger across recovery; CANCEL stops the whole queue. Report all 24 target outcomes without promising normal success or numerical correctness."
+  ],
+  "groups": {
+    "M": {
+      "name": "四类势d=1完整规模的CPU算符计时",
+      "optional": false,
+      "priority": 1,
+      "layouts": [
+        "linear",
+        "curved",
+        "QPgolden",
+        "random"
+      ],
+      "d_values": [
+        1.0
+      ],
+      "n_values": [
+        4,
+        9,
+        16,
+        25,
+        36,
+        49
+      ],
+      "delta_values": [
+        0.1
+      ],
+      "time_values": [
+        10.0
+      ],
+      "random_seeds": [
+        42
+      ],
+      "curvature_ratios": [
+        0.5
+      ],
+      "qp_phase_ids": [
+        "q0"
+      ],
+      "case_count": 24,
+      "measurement_targets_before_history_failure_and_budget": 24,
+      "fixed_parameter_group_count": 4,
+      "new_run_count": null,
+      "classification": "analysis_category_not_failure_boundary",
+      "comparison": "Four potentials at d=1 over every n=4,9,16,25,36,49, requesting min(n,2) operators. Linear uses audited historical stage subsets only; curved and QPgolden precede random. This campaign reports CPU timing rather than numerical-accuracy certification.",
+      "count_semantics": "24 protocol-qualified timing targets. Eight legacy records can supply pending historical stage-subset candidates, not current-protocol whole-run measurements; 16 new candidates remain if all eight are accepted. Numerical/runtime stops, budget skips and audit gaps stay visible."
+    }
+  },
+  "summary": {
+    "unique_candidate_cases": 24,
+    "unique_cases": 24,
+    "main_cases": 24,
+    "required_cases": 24,
+    "optional_cases": 0,
+    "fixed_parameter_groups": 4,
+    "single_measurement_targets_before_history_failure_and_budget": 24,
+    "scope_counts": {
+      "full_sites": 4,
+      "sample2": 20
+    },
+    "scale_counts": {
+      "4": 4,
+      "9": 4,
+      "16": 4,
+      "25": 4,
+      "36": 4,
+      "49": 4
+    },
+    "candidate_reuse_count": 8,
+    "candidate_new_count_if_reuse_audits_pass": 16,
+    "candidate_count_condition": "Six linear and random n=4/9 legacy records pass source/input/stage-timing subset audits for the selected sites. Acceptance provides derived historical evidence, not a fresh-protocol solver/worker wall measurement.",
+    "planned_new_run_count": null,
+    "planned_reuse_count": null,
+    "history_audit_status": "pending",
+    "executed_measurements": 0,
+    "queued_cases": 0,
+    "setup_budget_hours": 24,
+    "compute_budget_hours": 300,
+    "report_budget_hours": 12,
+    "campaign_budget_hours": 336,
+    "new_execution_group_count": 3,
+    "new_execution_budget_hours_per_group": 100,
+    "count_semantics": "24 timing targets retain all six scales for four potentials. Four n=4 targets are full_sites; twenty others are sample2 (sites 0,1). New unmodified and sanitized completions are separate, and historical-derived subsets are a third evidence type. No guarantee of 24 successful normal runs.",
+    "counts_exclude": [
+      "n=1 mechanism checks",
+      "setup and historical subset-audit work",
+      "future deferred GPU work"
+    ],
+    "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+    "candidate_reuse_kind": "historical_stage_subset",
+    "numerical_validation": "not_run_by_design"
+  },
+  "cases": [
+    {
+      "case_id": "M_linear_n4_d1_delta0p1_t10",
+      "group": "M",
+      "priority": 1,
+      "optional": false,
+      "n": 4,
+      "L": 2,
+      "dim": 2,
+      "layout": "linear",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": null,
+      "curvature_ratio": null,
+      "x": 0.0,
+      "phase_id": null,
+      "phase_row": null,
+      "phase_col": null,
+      "sites_scope": "full_sites",
+      "sites": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "site_count": 4,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": false,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "audit_historical_stage_subset_reuse_only",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [],
+      "parameter_group_id": "cpu_pg_5a40c7a9a89e69cf",
+      "scale_order": 1,
+      "previous_scale_case_id": null,
+      "execution_dependency_semantics": "first_scale_no_predecessor",
+      "group_order": 1,
+      "historical_candidate_result": "test_imb/reports/linear_cpu_single_gpu_20261025/data/raw_runs/ppi_cpu_baseline_20261020_now/results/L2_n4/run1_full/result.json",
+      "historical_candidate_status": "historical_stage_subset_pending_audit",
+      "execution_mode": "historical_stage_subset_reuse_only",
+      "new_run_allowed": false,
+      "history_audit_failure_action": "history_resolution_needed; no automatic rerun of a known candidate, and no fallback worker for reuse-only linear",
+      "case_deadline_policy": "not_applicable_no_new_worker",
+      "group_wall_budget_s": 0,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": {
+        "kind": "historical_stage_subset",
+        "audit_status": "pending_audit",
+        "derived_timing": true,
+        "source_result": "test_imb/reports/linear_cpu_single_gpu_20261025/data/raw_runs/ppi_cpu_baseline_20261020_now/results/L2_n4/run1_full/result.json",
+        "source_protocol_id": null,
+        "requested_protocol_id": "cpu_timing_sample2_nan_zero_v1",
+        "source_original_sites": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "source_original_site_count": 4,
+        "selected_sites": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "formula": "source.timing.hamiltonian_s + sum(source.timing.sites[site].total_s for selected sites)",
+        "H_s": 7.154898601998866,
+        "selected_site_total_s": [
+          15.658101850000094,
+          14.593153547999464,
+          14.498318583999207,
+          14.611178211000151
+        ],
+        "derived_stage_sum_s": 66.51565079499778,
+        "current_protocol_solver_wall_s": null,
+        "current_protocol_worker_wall_s": null,
+        "includes_new_nan_policy_overhead": false,
+        "interpretation": "Recorded historical stage subset only; source scope and legacy behavior differ from a fresh run of this protocol. Audit before using it as timing evidence or a progression gate.",
+        "current_scope_peak_rss_bytes": null,
+        "resource_scope_note": "Original source RSS measures the old full worker scope and cannot be relabelled as a new two-site memory measurement."
+      }
+    },
+    {
+      "case_id": "M_linear_n9_d1_delta0p1_t10",
+      "group": "M",
+      "priority": 1,
+      "optional": false,
+      "n": 9,
+      "L": 3,
+      "dim": 2,
+      "layout": "linear",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": null,
+      "curvature_ratio": null,
+      "x": 0.0,
+      "phase_id": null,
+      "phase_row": null,
+      "phase_col": null,
+      "sites_scope": "sample2",
+      "sites": [
+        0,
+        1
+      ],
+      "site_count": 2,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": false,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "audit_historical_stage_subset_reuse_only",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [
+        "M_linear_n4_d1_delta0p1_t10"
+      ],
+      "parameter_group_id": "cpu_pg_5a40c7a9a89e69cf",
+      "scale_order": 2,
+      "previous_scale_case_id": "M_linear_n4_d1_delta0p1_t10",
+      "execution_dependency_semantics": "previous_scale_success_in_same_parameter_group",
+      "group_order": 1,
+      "historical_candidate_result": "test_imb/reports/linear_cpu_single_gpu_20261025/data/raw_runs/ppi_cpu_baseline_20261020_now/results/L3_n9/run1_full/result.json",
+      "historical_candidate_status": "historical_stage_subset_pending_audit",
+      "execution_mode": "historical_stage_subset_reuse_only",
+      "new_run_allowed": false,
+      "history_audit_failure_action": "history_resolution_needed; no automatic rerun of a known candidate, and no fallback worker for reuse-only linear",
+      "case_deadline_policy": "not_applicable_no_new_worker",
+      "group_wall_budget_s": 0,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": {
+        "kind": "historical_stage_subset",
+        "audit_status": "pending_audit",
+        "derived_timing": true,
+        "source_result": "test_imb/reports/linear_cpu_single_gpu_20261025/data/raw_runs/ppi_cpu_baseline_20261020_now/results/L3_n9/run1_full/result.json",
+        "source_protocol_id": null,
+        "requested_protocol_id": "cpu_timing_sample2_nan_zero_v1",
+        "source_original_sites": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8
+        ],
+        "source_original_site_count": 9,
+        "selected_sites": [
+          0,
+          1
+        ],
+        "formula": "source.timing.hamiltonian_s + sum(source.timing.sites[site].total_s for selected sites)",
+        "H_s": 54.04108372299925,
+        "selected_site_total_s": [
+          73.5728089209988,
+          72.36714715499875
+        ],
+        "derived_stage_sum_s": 199.9810397989968,
+        "current_protocol_solver_wall_s": null,
+        "current_protocol_worker_wall_s": null,
+        "includes_new_nan_policy_overhead": false,
+        "interpretation": "Recorded historical stage subset only; source scope and legacy behavior differ from a fresh run of this protocol. Audit before using it as timing evidence or a progression gate.",
+        "current_scope_peak_rss_bytes": null,
+        "resource_scope_note": "Original source RSS measures the old full worker scope and cannot be relabelled as a new two-site memory measurement."
+      }
+    },
+    {
+      "case_id": "M_linear_n16_d1_delta0p1_t10",
+      "group": "M",
+      "priority": 1,
+      "optional": false,
+      "n": 16,
+      "L": 4,
+      "dim": 2,
+      "layout": "linear",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": null,
+      "curvature_ratio": null,
+      "x": 0.0,
+      "phase_id": null,
+      "phase_row": null,
+      "phase_col": null,
+      "sites_scope": "sample2",
+      "sites": [
+        0,
+        1
+      ],
+      "site_count": 2,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": false,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "audit_historical_stage_subset_reuse_only",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [
+        "M_linear_n9_d1_delta0p1_t10"
+      ],
+      "parameter_group_id": "cpu_pg_5a40c7a9a89e69cf",
+      "scale_order": 3,
+      "previous_scale_case_id": "M_linear_n9_d1_delta0p1_t10",
+      "execution_dependency_semantics": "previous_scale_success_in_same_parameter_group",
+      "group_order": 1,
+      "historical_candidate_result": "test_imb/reports/linear_cpu_single_gpu_20261025/data/raw_runs/ppi_cpu_baseline_20261020_now/results/L4_n16/run1_full/result.json",
+      "historical_candidate_status": "historical_stage_subset_pending_audit",
+      "execution_mode": "historical_stage_subset_reuse_only",
+      "new_run_allowed": false,
+      "history_audit_failure_action": "history_resolution_needed; no automatic rerun of a known candidate, and no fallback worker for reuse-only linear",
+      "case_deadline_policy": "not_applicable_no_new_worker",
+      "group_wall_budget_s": 0,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": {
+        "kind": "historical_stage_subset",
+        "audit_status": "pending_audit",
+        "derived_timing": true,
+        "source_result": "test_imb/reports/linear_cpu_single_gpu_20261025/data/raw_runs/ppi_cpu_baseline_20261020_now/results/L4_n16/run1_full/result.json",
+        "source_protocol_id": null,
+        "requested_protocol_id": "cpu_timing_sample2_nan_zero_v1",
+        "source_original_sites": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15
+        ],
+        "source_original_site_count": 16,
+        "selected_sites": [
+          0,
+          1
+        ],
+        "formula": "source.timing.hamiltonian_s + sum(source.timing.sites[site].total_s for selected sites)",
+        "H_s": 266.60536935299933,
+        "selected_site_total_s": [
+          278.7427715369995,
+          289.6517509080004
+        ],
+        "derived_stage_sum_s": 834.9998917979992,
+        "current_protocol_solver_wall_s": null,
+        "current_protocol_worker_wall_s": null,
+        "includes_new_nan_policy_overhead": false,
+        "interpretation": "Recorded historical stage subset only; source scope and legacy behavior differ from a fresh run of this protocol. Audit before using it as timing evidence or a progression gate.",
+        "current_scope_peak_rss_bytes": null,
+        "resource_scope_note": "Original source RSS measures the old full worker scope and cannot be relabelled as a new two-site memory measurement."
+      }
+    },
+    {
+      "case_id": "M_linear_n25_d1_delta0p1_t10",
+      "group": "M",
+      "priority": 1,
+      "optional": false,
+      "n": 25,
+      "L": 5,
+      "dim": 2,
+      "layout": "linear",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": null,
+      "curvature_ratio": null,
+      "x": 0.0,
+      "phase_id": null,
+      "phase_row": null,
+      "phase_col": null,
+      "sites_scope": "sample2",
+      "sites": [
+        0,
+        1
+      ],
+      "site_count": 2,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": false,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "audit_historical_stage_subset_reuse_only",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [
+        "M_linear_n16_d1_delta0p1_t10"
+      ],
+      "parameter_group_id": "cpu_pg_5a40c7a9a89e69cf",
+      "scale_order": 4,
+      "previous_scale_case_id": "M_linear_n16_d1_delta0p1_t10",
+      "execution_dependency_semantics": "previous_scale_success_in_same_parameter_group",
+      "group_order": 1,
+      "historical_candidate_result": "test_imb/reports/linear_cpu_single_gpu_20261025/data/raw_runs/ppi_cpu_baseline_20261021_10sites/results/L5_n25/run1_site_count/result.json",
+      "historical_candidate_status": "historical_stage_subset_pending_audit",
+      "execution_mode": "historical_stage_subset_reuse_only",
+      "new_run_allowed": false,
+      "history_audit_failure_action": "history_resolution_needed; no automatic rerun of a known candidate, and no fallback worker for reuse-only linear",
+      "case_deadline_policy": "not_applicable_no_new_worker",
+      "group_wall_budget_s": 0,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": {
+        "kind": "historical_stage_subset",
+        "audit_status": "pending_audit",
+        "derived_timing": true,
+        "source_result": "test_imb/reports/linear_cpu_single_gpu_20261025/data/raw_runs/ppi_cpu_baseline_20261021_10sites/results/L5_n25/run1_site_count/result.json",
+        "source_protocol_id": null,
+        "requested_protocol_id": "cpu_timing_sample2_nan_zero_v1",
+        "source_original_sites": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9
+        ],
+        "source_original_site_count": 10,
+        "selected_sites": [
+          0,
+          1
+        ],
+        "formula": "source.timing.hamiltonian_s + sum(source.timing.sites[site].total_s for selected sites)",
+        "H_s": 1936.1322700880119,
+        "selected_site_total_s": [
+          1969.0031130040006,
+          1965.1582667570037
+        ],
+        "derived_stage_sum_s": 5870.293649849016,
+        "current_protocol_solver_wall_s": null,
+        "current_protocol_worker_wall_s": null,
+        "includes_new_nan_policy_overhead": false,
+        "interpretation": "Recorded historical stage subset only; source scope and legacy behavior differ from a fresh run of this protocol. Audit before using it as timing evidence or a progression gate.",
+        "current_scope_peak_rss_bytes": null,
+        "resource_scope_note": "Original source RSS measures the old full worker scope and cannot be relabelled as a new two-site memory measurement."
+      }
+    },
+    {
+      "case_id": "M_linear_n36_d1_delta0p1_t10",
+      "group": "M",
+      "priority": 1,
+      "optional": false,
+      "n": 36,
+      "L": 6,
+      "dim": 2,
+      "layout": "linear",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": null,
+      "curvature_ratio": null,
+      "x": 0.0,
+      "phase_id": null,
+      "phase_row": null,
+      "phase_col": null,
+      "sites_scope": "sample2",
+      "sites": [
+        0,
+        1
+      ],
+      "site_count": 2,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": false,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "audit_historical_stage_subset_reuse_only",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [
+        "M_linear_n25_d1_delta0p1_t10"
+      ],
+      "parameter_group_id": "cpu_pg_5a40c7a9a89e69cf",
+      "scale_order": 5,
+      "previous_scale_case_id": "M_linear_n25_d1_delta0p1_t10",
+      "execution_dependency_semantics": "previous_scale_success_in_same_parameter_group",
+      "group_order": 1,
+      "historical_candidate_result": "test_imb/reports/linear_cpu_single_gpu_20261025/data/raw_runs/ppi_cpu_baseline_20261021_10sites/results/L6_n36/run1_site_count/result.json",
+      "historical_candidate_status": "historical_stage_subset_pending_audit",
+      "execution_mode": "historical_stage_subset_reuse_only",
+      "new_run_allowed": false,
+      "history_audit_failure_action": "history_resolution_needed; no automatic rerun of a known candidate, and no fallback worker for reuse-only linear",
+      "case_deadline_policy": "not_applicable_no_new_worker",
+      "group_wall_budget_s": 0,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": {
+        "kind": "historical_stage_subset",
+        "audit_status": "pending_audit",
+        "derived_timing": true,
+        "source_result": "test_imb/reports/linear_cpu_single_gpu_20261025/data/raw_runs/ppi_cpu_baseline_20261021_10sites/results/L6_n36/run1_site_count/result.json",
+        "source_protocol_id": null,
+        "requested_protocol_id": "cpu_timing_sample2_nan_zero_v1",
+        "source_original_sites": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9
+        ],
+        "source_original_site_count": 10,
+        "selected_sites": [
+          0,
+          1
+        ],
+        "formula": "source.timing.hamiltonian_s + sum(source.timing.sites[site].total_s for selected sites)",
+        "H_s": 12180.578668361006,
+        "selected_site_total_s": [
+          7385.983305230999,
+          7273.551627471999
+        ],
+        "derived_stage_sum_s": 26840.113601064004,
+        "current_protocol_solver_wall_s": null,
+        "current_protocol_worker_wall_s": null,
+        "includes_new_nan_policy_overhead": false,
+        "interpretation": "Recorded historical stage subset only; source scope and legacy behavior differ from a fresh run of this protocol. Audit before using it as timing evidence or a progression gate.",
+        "current_scope_peak_rss_bytes": null,
+        "resource_scope_note": "Original source RSS measures the old full worker scope and cannot be relabelled as a new two-site memory measurement."
+      }
+    },
+    {
+      "case_id": "M_linear_n49_d1_delta0p1_t10",
+      "group": "M",
+      "priority": 1,
+      "optional": false,
+      "n": 49,
+      "L": 7,
+      "dim": 2,
+      "layout": "linear",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": null,
+      "curvature_ratio": null,
+      "x": 0.0,
+      "phase_id": null,
+      "phase_row": null,
+      "phase_col": null,
+      "sites_scope": "sample2",
+      "sites": [
+        0,
+        1
+      ],
+      "site_count": 2,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": false,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "audit_historical_stage_subset_reuse_only",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [
+        "M_linear_n36_d1_delta0p1_t10"
+      ],
+      "parameter_group_id": "cpu_pg_5a40c7a9a89e69cf",
+      "scale_order": 6,
+      "previous_scale_case_id": "M_linear_n36_d1_delta0p1_t10",
+      "execution_dependency_semantics": "previous_scale_success_in_same_parameter_group",
+      "group_order": 1,
+      "historical_candidate_result": "test_imb/reports/linear_cpu_single_gpu_20261025/data/raw_runs/ppi_cpu_baseline_20261021_10sites/results/L7_n49/run1_site_count/result.json",
+      "historical_candidate_status": "historical_stage_subset_pending_audit",
+      "execution_mode": "historical_stage_subset_reuse_only",
+      "new_run_allowed": false,
+      "history_audit_failure_action": "history_resolution_needed; no automatic rerun of a known candidate, and no fallback worker for reuse-only linear",
+      "case_deadline_policy": "not_applicable_no_new_worker",
+      "group_wall_budget_s": 0,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": {
+        "kind": "historical_stage_subset",
+        "audit_status": "pending_audit",
+        "derived_timing": true,
+        "source_result": "test_imb/reports/linear_cpu_single_gpu_20261025/data/raw_runs/ppi_cpu_baseline_20261021_10sites/results/L7_n49/run1_site_count/result.json",
+        "source_protocol_id": null,
+        "requested_protocol_id": "cpu_timing_sample2_nan_zero_v1",
+        "source_original_sites": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9
+        ],
+        "source_original_site_count": 10,
+        "selected_sites": [
+          0,
+          1
+        ],
+        "formula": "source.timing.hamiltonian_s + sum(source.timing.sites[site].total_s for selected sites)",
+        "H_s": 58694.86054071601,
+        "selected_site_total_s": [
+          18553.367755565996,
+          18340.419097166014
+        ],
+        "derived_stage_sum_s": 95588.64739344802,
+        "current_protocol_solver_wall_s": null,
+        "current_protocol_worker_wall_s": null,
+        "includes_new_nan_policy_overhead": false,
+        "interpretation": "Recorded historical stage subset only; source scope and legacy behavior differ from a fresh run of this protocol. Audit before using it as timing evidence or a progression gate.",
+        "current_scope_peak_rss_bytes": null,
+        "resource_scope_note": "Original source RSS measures the old full worker scope and cannot be relabelled as a new two-site memory measurement."
+      }
+    },
+    {
+      "case_id": "M_curved_n4_d1_delta0p1_t10_k0p5",
+      "group": "M",
+      "priority": 2,
+      "optional": false,
+      "n": 4,
+      "L": 2,
+      "dim": 2,
+      "layout": "curved",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": null,
+      "curvature_ratio": 0.5,
+      "x": 2.6666666666666665,
+      "phase_id": null,
+      "phase_row": null,
+      "phase_col": null,
+      "sites_scope": "full_sites",
+      "sites": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "site_count": 4,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": true,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "resolve_history_then_new_timing_with_group_budget",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [],
+      "parameter_group_id": "cpu_pg_c6a5a7157d4648a7",
+      "scale_order": 1,
+      "previous_scale_case_id": null,
+      "execution_dependency_semantics": "first_scale_no_predecessor",
+      "group_order": 2,
+      "historical_candidate_result": null,
+      "historical_candidate_status": "no_completed_candidate_registered",
+      "execution_mode": "history_subset_first_then_new_with_group_budget",
+      "new_run_allowed": true,
+      "history_audit_failure_action": null,
+      "case_deadline_policy": "inherit_group_remaining_budget",
+      "group_wall_budget_s": 360000,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": null
+    },
+    {
+      "case_id": "M_curved_n9_d1_delta0p1_t10_k0p5",
+      "group": "M",
+      "priority": 2,
+      "optional": false,
+      "n": 9,
+      "L": 3,
+      "dim": 2,
+      "layout": "curved",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": null,
+      "curvature_ratio": 0.5,
+      "x": 5.0625,
+      "phase_id": null,
+      "phase_row": null,
+      "phase_col": null,
+      "sites_scope": "sample2",
+      "sites": [
+        0,
+        1
+      ],
+      "site_count": 2,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": true,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "resolve_history_then_new_timing_with_group_budget",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [
+        "M_curved_n4_d1_delta0p1_t10_k0p5"
+      ],
+      "parameter_group_id": "cpu_pg_c6a5a7157d4648a7",
+      "scale_order": 2,
+      "previous_scale_case_id": "M_curved_n4_d1_delta0p1_t10_k0p5",
+      "execution_dependency_semantics": "previous_scale_success_in_same_parameter_group",
+      "group_order": 2,
+      "historical_candidate_result": null,
+      "historical_candidate_status": "no_completed_candidate_registered",
+      "execution_mode": "history_subset_first_then_new_with_group_budget",
+      "new_run_allowed": true,
+      "history_audit_failure_action": null,
+      "case_deadline_policy": "inherit_group_remaining_budget",
+      "group_wall_budget_s": 360000,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": null
+    },
+    {
+      "case_id": "M_curved_n16_d1_delta0p1_t10_k0p5",
+      "group": "M",
+      "priority": 2,
+      "optional": false,
+      "n": 16,
+      "L": 4,
+      "dim": 2,
+      "layout": "curved",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": null,
+      "curvature_ratio": 0.5,
+      "x": 8.533333333333333,
+      "phase_id": null,
+      "phase_row": null,
+      "phase_col": null,
+      "sites_scope": "sample2",
+      "sites": [
+        0,
+        1
+      ],
+      "site_count": 2,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": true,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "resolve_history_then_new_timing_with_group_budget",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [
+        "M_curved_n9_d1_delta0p1_t10_k0p5"
+      ],
+      "parameter_group_id": "cpu_pg_c6a5a7157d4648a7",
+      "scale_order": 3,
+      "previous_scale_case_id": "M_curved_n9_d1_delta0p1_t10_k0p5",
+      "execution_dependency_semantics": "previous_scale_success_in_same_parameter_group",
+      "group_order": 2,
+      "historical_candidate_result": null,
+      "historical_candidate_status": "no_completed_candidate_registered",
+      "execution_mode": "history_subset_first_then_new_with_group_budget",
+      "new_run_allowed": true,
+      "history_audit_failure_action": null,
+      "case_deadline_policy": "inherit_group_remaining_budget",
+      "group_wall_budget_s": 360000,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": null
+    },
+    {
+      "case_id": "M_curved_n25_d1_delta0p1_t10_k0p5",
+      "group": "M",
+      "priority": 2,
+      "optional": false,
+      "n": 25,
+      "L": 5,
+      "dim": 2,
+      "layout": "curved",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": null,
+      "curvature_ratio": 0.5,
+      "x": 13.020833333333334,
+      "phase_id": null,
+      "phase_row": null,
+      "phase_col": null,
+      "sites_scope": "sample2",
+      "sites": [
+        0,
+        1
+      ],
+      "site_count": 2,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": true,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "resolve_history_then_new_timing_with_group_budget",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [
+        "M_curved_n16_d1_delta0p1_t10_k0p5"
+      ],
+      "parameter_group_id": "cpu_pg_c6a5a7157d4648a7",
+      "scale_order": 4,
+      "previous_scale_case_id": "M_curved_n16_d1_delta0p1_t10_k0p5",
+      "execution_dependency_semantics": "previous_scale_success_in_same_parameter_group",
+      "group_order": 2,
+      "historical_candidate_result": null,
+      "historical_candidate_status": "no_completed_candidate_registered",
+      "execution_mode": "history_subset_first_then_new_with_group_budget",
+      "new_run_allowed": true,
+      "history_audit_failure_action": null,
+      "case_deadline_policy": "inherit_group_remaining_budget",
+      "group_wall_budget_s": 360000,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": null
+    },
+    {
+      "case_id": "M_curved_n36_d1_delta0p1_t10_k0p5",
+      "group": "M",
+      "priority": 2,
+      "optional": false,
+      "n": 36,
+      "L": 6,
+      "dim": 2,
+      "layout": "curved",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": null,
+      "curvature_ratio": 0.5,
+      "x": 18.514285714285716,
+      "phase_id": null,
+      "phase_row": null,
+      "phase_col": null,
+      "sites_scope": "sample2",
+      "sites": [
+        0,
+        1
+      ],
+      "site_count": 2,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": true,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "resolve_history_then_new_timing_with_group_budget",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [
+        "M_curved_n25_d1_delta0p1_t10_k0p5"
+      ],
+      "parameter_group_id": "cpu_pg_c6a5a7157d4648a7",
+      "scale_order": 5,
+      "previous_scale_case_id": "M_curved_n25_d1_delta0p1_t10_k0p5",
+      "execution_dependency_semantics": "previous_scale_success_in_same_parameter_group",
+      "group_order": 2,
+      "historical_candidate_result": null,
+      "historical_candidate_status": "no_completed_candidate_registered",
+      "execution_mode": "history_subset_first_then_new_with_group_budget",
+      "new_run_allowed": true,
+      "history_audit_failure_action": null,
+      "case_deadline_policy": "inherit_group_remaining_budget",
+      "group_wall_budget_s": 360000,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": null
+    },
+    {
+      "case_id": "M_curved_n49_d1_delta0p1_t10_k0p5",
+      "group": "M",
+      "priority": 2,
+      "optional": false,
+      "n": 49,
+      "L": 7,
+      "dim": 2,
+      "layout": "curved",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": null,
+      "curvature_ratio": 0.5,
+      "x": 25.010416666666668,
+      "phase_id": null,
+      "phase_row": null,
+      "phase_col": null,
+      "sites_scope": "sample2",
+      "sites": [
+        0,
+        1
+      ],
+      "site_count": 2,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": true,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "resolve_history_then_new_timing_with_group_budget",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [
+        "M_curved_n36_d1_delta0p1_t10_k0p5"
+      ],
+      "parameter_group_id": "cpu_pg_c6a5a7157d4648a7",
+      "scale_order": 6,
+      "previous_scale_case_id": "M_curved_n36_d1_delta0p1_t10_k0p5",
+      "execution_dependency_semantics": "previous_scale_success_in_same_parameter_group",
+      "group_order": 2,
+      "historical_candidate_result": null,
+      "historical_candidate_status": "no_completed_candidate_registered",
+      "execution_mode": "history_subset_first_then_new_with_group_budget",
+      "new_run_allowed": true,
+      "history_audit_failure_action": null,
+      "case_deadline_policy": "inherit_group_remaining_budget",
+      "group_wall_budget_s": 360000,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": null
+    },
+    {
+      "case_id": "M_QPgolden_n4_d1_delta0p1_t10_q0",
+      "group": "M",
+      "priority": 3,
+      "optional": false,
+      "n": 4,
+      "L": 2,
+      "dim": 2,
+      "layout": "QPgolden",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": null,
+      "curvature_ratio": null,
+      "x": null,
+      "phase_id": "q0",
+      "phase_row": 0.0,
+      "phase_col": 0.0,
+      "sites_scope": "full_sites",
+      "sites": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "site_count": 4,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": true,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "resolve_history_then_new_timing_with_group_budget",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [],
+      "parameter_group_id": "cpu_pg_f86e12ea4d2bf7aa",
+      "scale_order": 1,
+      "previous_scale_case_id": null,
+      "execution_dependency_semantics": "first_scale_no_predecessor",
+      "group_order": 3,
+      "historical_candidate_result": null,
+      "historical_candidate_status": "no_completed_candidate_registered",
+      "execution_mode": "history_subset_first_then_new_with_group_budget",
+      "new_run_allowed": true,
+      "history_audit_failure_action": null,
+      "case_deadline_policy": "inherit_group_remaining_budget",
+      "group_wall_budget_s": 360000,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": null
+    },
+    {
+      "case_id": "M_QPgolden_n9_d1_delta0p1_t10_q0",
+      "group": "M",
+      "priority": 3,
+      "optional": false,
+      "n": 9,
+      "L": 3,
+      "dim": 2,
+      "layout": "QPgolden",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": null,
+      "curvature_ratio": null,
+      "x": null,
+      "phase_id": "q0",
+      "phase_row": 0.0,
+      "phase_col": 0.0,
+      "sites_scope": "sample2",
+      "sites": [
+        0,
+        1
+      ],
+      "site_count": 2,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": true,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "resolve_history_then_new_timing_with_group_budget",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [
+        "M_QPgolden_n4_d1_delta0p1_t10_q0"
+      ],
+      "parameter_group_id": "cpu_pg_f86e12ea4d2bf7aa",
+      "scale_order": 2,
+      "previous_scale_case_id": "M_QPgolden_n4_d1_delta0p1_t10_q0",
+      "execution_dependency_semantics": "previous_scale_success_in_same_parameter_group",
+      "group_order": 3,
+      "historical_candidate_result": null,
+      "historical_candidate_status": "no_completed_candidate_registered",
+      "execution_mode": "history_subset_first_then_new_with_group_budget",
+      "new_run_allowed": true,
+      "history_audit_failure_action": null,
+      "case_deadline_policy": "inherit_group_remaining_budget",
+      "group_wall_budget_s": 360000,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": null
+    },
+    {
+      "case_id": "M_QPgolden_n16_d1_delta0p1_t10_q0",
+      "group": "M",
+      "priority": 3,
+      "optional": false,
+      "n": 16,
+      "L": 4,
+      "dim": 2,
+      "layout": "QPgolden",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": null,
+      "curvature_ratio": null,
+      "x": null,
+      "phase_id": "q0",
+      "phase_row": 0.0,
+      "phase_col": 0.0,
+      "sites_scope": "sample2",
+      "sites": [
+        0,
+        1
+      ],
+      "site_count": 2,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": true,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "resolve_history_then_new_timing_with_group_budget",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [
+        "M_QPgolden_n9_d1_delta0p1_t10_q0"
+      ],
+      "parameter_group_id": "cpu_pg_f86e12ea4d2bf7aa",
+      "scale_order": 3,
+      "previous_scale_case_id": "M_QPgolden_n9_d1_delta0p1_t10_q0",
+      "execution_dependency_semantics": "previous_scale_success_in_same_parameter_group",
+      "group_order": 3,
+      "historical_candidate_result": null,
+      "historical_candidate_status": "no_completed_candidate_registered",
+      "execution_mode": "history_subset_first_then_new_with_group_budget",
+      "new_run_allowed": true,
+      "history_audit_failure_action": null,
+      "case_deadline_policy": "inherit_group_remaining_budget",
+      "group_wall_budget_s": 360000,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": null
+    },
+    {
+      "case_id": "M_QPgolden_n25_d1_delta0p1_t10_q0",
+      "group": "M",
+      "priority": 3,
+      "optional": false,
+      "n": 25,
+      "L": 5,
+      "dim": 2,
+      "layout": "QPgolden",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": null,
+      "curvature_ratio": null,
+      "x": null,
+      "phase_id": "q0",
+      "phase_row": 0.0,
+      "phase_col": 0.0,
+      "sites_scope": "sample2",
+      "sites": [
+        0,
+        1
+      ],
+      "site_count": 2,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": true,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "resolve_history_then_new_timing_with_group_budget",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [
+        "M_QPgolden_n16_d1_delta0p1_t10_q0"
+      ],
+      "parameter_group_id": "cpu_pg_f86e12ea4d2bf7aa",
+      "scale_order": 4,
+      "previous_scale_case_id": "M_QPgolden_n16_d1_delta0p1_t10_q0",
+      "execution_dependency_semantics": "previous_scale_success_in_same_parameter_group",
+      "group_order": 3,
+      "historical_candidate_result": null,
+      "historical_candidate_status": "no_completed_candidate_registered",
+      "execution_mode": "history_subset_first_then_new_with_group_budget",
+      "new_run_allowed": true,
+      "history_audit_failure_action": null,
+      "case_deadline_policy": "inherit_group_remaining_budget",
+      "group_wall_budget_s": 360000,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": null
+    },
+    {
+      "case_id": "M_QPgolden_n36_d1_delta0p1_t10_q0",
+      "group": "M",
+      "priority": 3,
+      "optional": false,
+      "n": 36,
+      "L": 6,
+      "dim": 2,
+      "layout": "QPgolden",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": null,
+      "curvature_ratio": null,
+      "x": null,
+      "phase_id": "q0",
+      "phase_row": 0.0,
+      "phase_col": 0.0,
+      "sites_scope": "sample2",
+      "sites": [
+        0,
+        1
+      ],
+      "site_count": 2,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": true,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "resolve_history_then_new_timing_with_group_budget",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [
+        "M_QPgolden_n25_d1_delta0p1_t10_q0"
+      ],
+      "parameter_group_id": "cpu_pg_f86e12ea4d2bf7aa",
+      "scale_order": 5,
+      "previous_scale_case_id": "M_QPgolden_n25_d1_delta0p1_t10_q0",
+      "execution_dependency_semantics": "previous_scale_success_in_same_parameter_group",
+      "group_order": 3,
+      "historical_candidate_result": null,
+      "historical_candidate_status": "no_completed_candidate_registered",
+      "execution_mode": "history_subset_first_then_new_with_group_budget",
+      "new_run_allowed": true,
+      "history_audit_failure_action": null,
+      "case_deadline_policy": "inherit_group_remaining_budget",
+      "group_wall_budget_s": 360000,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": null
+    },
+    {
+      "case_id": "M_QPgolden_n49_d1_delta0p1_t10_q0",
+      "group": "M",
+      "priority": 3,
+      "optional": false,
+      "n": 49,
+      "L": 7,
+      "dim": 2,
+      "layout": "QPgolden",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": null,
+      "curvature_ratio": null,
+      "x": null,
+      "phase_id": "q0",
+      "phase_row": 0.0,
+      "phase_col": 0.0,
+      "sites_scope": "sample2",
+      "sites": [
+        0,
+        1
+      ],
+      "site_count": 2,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": true,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "resolve_history_then_new_timing_with_group_budget",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [
+        "M_QPgolden_n36_d1_delta0p1_t10_q0"
+      ],
+      "parameter_group_id": "cpu_pg_f86e12ea4d2bf7aa",
+      "scale_order": 6,
+      "previous_scale_case_id": "M_QPgolden_n36_d1_delta0p1_t10_q0",
+      "execution_dependency_semantics": "previous_scale_success_in_same_parameter_group",
+      "group_order": 3,
+      "historical_candidate_result": null,
+      "historical_candidate_status": "no_completed_candidate_registered",
+      "execution_mode": "history_subset_first_then_new_with_group_budget",
+      "new_run_allowed": true,
+      "history_audit_failure_action": null,
+      "case_deadline_policy": "inherit_group_remaining_budget",
+      "group_wall_budget_s": 360000,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": null
+    },
+    {
+      "case_id": "M_random_n4_d1_delta0p1_t10_seed42",
+      "group": "M",
+      "priority": 4,
+      "optional": false,
+      "n": 4,
+      "L": 2,
+      "dim": 2,
+      "layout": "random",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": 42,
+      "curvature_ratio": null,
+      "x": null,
+      "phase_id": null,
+      "phase_row": null,
+      "phase_col": null,
+      "sites_scope": "full_sites",
+      "sites": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "site_count": 4,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": false,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "audit_historical_stage_subset_before_any_new_run",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [],
+      "parameter_group_id": "cpu_pg_0f44848904d1518a",
+      "scale_order": 1,
+      "previous_scale_case_id": null,
+      "execution_dependency_semantics": "first_scale_no_predecessor",
+      "group_order": 4,
+      "historical_candidate_result": "test_imb/results/random_cpu_single_gpu_lab_20261025/collected_20261030/ppi_random_baseline_20261025/cpu_full/L2_n4/run1_full/result.json",
+      "historical_candidate_status": "historical_stage_subset_pending_audit",
+      "execution_mode": "history_subset_first_then_new_with_group_budget",
+      "new_run_allowed": true,
+      "history_audit_failure_action": "history_resolution_needed; no automatic rerun of a known candidate, and no fallback worker for reuse-only linear",
+      "case_deadline_policy": "inherit_group_remaining_budget",
+      "group_wall_budget_s": 360000,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": {
+        "kind": "historical_stage_subset",
+        "audit_status": "pending_audit",
+        "derived_timing": true,
+        "source_result": "test_imb/results/random_cpu_single_gpu_lab_20261025/collected_20261030/ppi_random_baseline_20261025/cpu_full/L2_n4/run1_full/result.json",
+        "source_protocol_id": null,
+        "requested_protocol_id": "cpu_timing_sample2_nan_zero_v1",
+        "source_original_sites": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "source_original_site_count": 4,
+        "selected_sites": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "formula": "source.timing.hamiltonian_s + sum(source.timing.sites[site].total_s for selected sites)",
+        "H_s": 8.914747553993948,
+        "selected_site_total_s": [
+          19.491206694976427,
+          18.533217103977222,
+          18.631449667038396,
+          18.680226034019142
+        ],
+        "derived_stage_sum_s": 84.25084705400513,
+        "current_protocol_solver_wall_s": null,
+        "current_protocol_worker_wall_s": null,
+        "includes_new_nan_policy_overhead": false,
+        "interpretation": "Recorded historical stage subset only; source scope and legacy behavior differ from a fresh run of this protocol. Audit before using it as timing evidence or a progression gate.",
+        "current_scope_peak_rss_bytes": null,
+        "resource_scope_note": "Original source RSS measures the old full worker scope and cannot be relabelled as a new two-site memory measurement."
+      }
+    },
+    {
+      "case_id": "M_random_n9_d1_delta0p1_t10_seed42",
+      "group": "M",
+      "priority": 4,
+      "optional": false,
+      "n": 9,
+      "L": 3,
+      "dim": 2,
+      "layout": "random",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": 42,
+      "curvature_ratio": null,
+      "x": null,
+      "phase_id": null,
+      "phase_row": null,
+      "phase_col": null,
+      "sites_scope": "sample2",
+      "sites": [
+        0,
+        1
+      ],
+      "site_count": 2,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": false,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "audit_historical_stage_subset_before_any_new_run",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [
+        "M_random_n4_d1_delta0p1_t10_seed42"
+      ],
+      "parameter_group_id": "cpu_pg_0f44848904d1518a",
+      "scale_order": 2,
+      "previous_scale_case_id": "M_random_n4_d1_delta0p1_t10_seed42",
+      "execution_dependency_semantics": "previous_scale_success_in_same_parameter_group",
+      "group_order": 4,
+      "historical_candidate_result": "test_imb/results/random_cpu_single_gpu_lab_20261025/collected_20261030/ppi_random_baseline_resume_20261025/cpu_full/L3_n9/run1_full/result.json",
+      "historical_candidate_status": "historical_stage_subset_pending_audit",
+      "execution_mode": "history_subset_first_then_new_with_group_budget",
+      "new_run_allowed": true,
+      "history_audit_failure_action": "history_resolution_needed; no automatic rerun of a known candidate, and no fallback worker for reuse-only linear",
+      "case_deadline_policy": "inherit_group_remaining_budget",
+      "group_wall_budget_s": 360000,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": {
+        "kind": "historical_stage_subset",
+        "audit_status": "pending_audit",
+        "derived_timing": true,
+        "source_result": "test_imb/results/random_cpu_single_gpu_lab_20261025/collected_20261030/ppi_random_baseline_resume_20261025/cpu_full/L3_n9/run1_full/result.json",
+        "source_protocol_id": null,
+        "requested_protocol_id": "cpu_timing_sample2_nan_zero_v1",
+        "source_original_sites": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8
+        ],
+        "source_original_site_count": 9,
+        "selected_sites": [
+          0,
+          1
+        ],
+        "formula": "source.timing.hamiltonian_s + sum(source.timing.sites[site].total_s for selected sites)",
+        "H_s": 69.99063418398146,
+        "selected_site_total_s": [
+          103.34715394902742,
+          101.50582411600044
+        ],
+        "derived_stage_sum_s": 274.8436122490093,
+        "current_protocol_solver_wall_s": null,
+        "current_protocol_worker_wall_s": null,
+        "includes_new_nan_policy_overhead": false,
+        "interpretation": "Recorded historical stage subset only; source scope and legacy behavior differ from a fresh run of this protocol. Audit before using it as timing evidence or a progression gate.",
+        "current_scope_peak_rss_bytes": null,
+        "resource_scope_note": "Original source RSS measures the old full worker scope and cannot be relabelled as a new two-site memory measurement."
+      }
+    },
+    {
+      "case_id": "M_random_n16_d1_delta0p1_t10_seed42",
+      "group": "M",
+      "priority": 4,
+      "optional": false,
+      "n": 16,
+      "L": 4,
+      "dim": 2,
+      "layout": "random",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": 42,
+      "curvature_ratio": null,
+      "x": null,
+      "phase_id": null,
+      "phase_row": null,
+      "phase_col": null,
+      "sites_scope": "sample2",
+      "sites": [
+        0,
+        1
+      ],
+      "site_count": 2,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": false,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "resolve_history_then_new_timing_with_group_budget",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [
+        "M_random_n9_d1_delta0p1_t10_seed42"
+      ],
+      "parameter_group_id": "cpu_pg_0f44848904d1518a",
+      "scale_order": 3,
+      "previous_scale_case_id": "M_random_n9_d1_delta0p1_t10_seed42",
+      "execution_dependency_semantics": "previous_scale_success_in_same_parameter_group",
+      "group_order": 4,
+      "historical_candidate_result": null,
+      "historical_candidate_status": "no_completed_candidate_registered",
+      "execution_mode": "history_subset_first_then_new_with_group_budget",
+      "new_run_allowed": true,
+      "history_audit_failure_action": null,
+      "case_deadline_policy": "inherit_group_remaining_budget",
+      "group_wall_budget_s": 360000,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": null
+    },
+    {
+      "case_id": "M_random_n25_d1_delta0p1_t10_seed42",
+      "group": "M",
+      "priority": 4,
+      "optional": false,
+      "n": 25,
+      "L": 5,
+      "dim": 2,
+      "layout": "random",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": 42,
+      "curvature_ratio": null,
+      "x": null,
+      "phase_id": null,
+      "phase_row": null,
+      "phase_col": null,
+      "sites_scope": "sample2",
+      "sites": [
+        0,
+        1
+      ],
+      "site_count": 2,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": false,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "resolve_history_then_new_timing_with_group_budget",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [
+        "M_random_n16_d1_delta0p1_t10_seed42"
+      ],
+      "parameter_group_id": "cpu_pg_0f44848904d1518a",
+      "scale_order": 4,
+      "previous_scale_case_id": "M_random_n16_d1_delta0p1_t10_seed42",
+      "execution_dependency_semantics": "previous_scale_success_in_same_parameter_group",
+      "group_order": 4,
+      "historical_candidate_result": null,
+      "historical_candidate_status": "no_completed_candidate_registered",
+      "execution_mode": "history_subset_first_then_new_with_group_budget",
+      "new_run_allowed": true,
+      "history_audit_failure_action": null,
+      "case_deadline_policy": "inherit_group_remaining_budget",
+      "group_wall_budget_s": 360000,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": null
+    },
+    {
+      "case_id": "M_random_n36_d1_delta0p1_t10_seed42",
+      "group": "M",
+      "priority": 4,
+      "optional": false,
+      "n": 36,
+      "L": 6,
+      "dim": 2,
+      "layout": "random",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": 42,
+      "curvature_ratio": null,
+      "x": null,
+      "phase_id": null,
+      "phase_row": null,
+      "phase_col": null,
+      "sites_scope": "sample2",
+      "sites": [
+        0,
+        1
+      ],
+      "site_count": 2,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": false,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "resolve_history_then_new_timing_with_group_budget",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [
+        "M_random_n25_d1_delta0p1_t10_seed42"
+      ],
+      "parameter_group_id": "cpu_pg_0f44848904d1518a",
+      "scale_order": 5,
+      "previous_scale_case_id": "M_random_n25_d1_delta0p1_t10_seed42",
+      "execution_dependency_semantics": "previous_scale_success_in_same_parameter_group",
+      "group_order": 4,
+      "historical_candidate_result": null,
+      "historical_candidate_status": "no_completed_candidate_registered",
+      "execution_mode": "history_subset_first_then_new_with_group_budget",
+      "new_run_allowed": true,
+      "history_audit_failure_action": null,
+      "case_deadline_policy": "inherit_group_remaining_budget",
+      "group_wall_budget_s": 360000,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": null
+    },
+    {
+      "case_id": "M_random_n49_d1_delta0p1_t10_seed42",
+      "group": "M",
+      "priority": 4,
+      "optional": false,
+      "n": 49,
+      "L": 7,
+      "dim": 2,
+      "layout": "random",
+      "d": 1.0,
+      "W": null,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "seed": 42,
+      "curvature_ratio": null,
+      "x": null,
+      "phase_id": null,
+      "phase_row": null,
+      "phase_col": null,
+      "sites_scope": "sample2",
+      "sites": [
+        0,
+        1
+      ],
+      "site_count": 2,
+      "repeats": 1,
+      "status": "design_only",
+      "input_sha256": null,
+      "input_artifact_status": "not_generated",
+      "execution_readiness": "not_executable_design",
+      "requires_new_input_builder": false,
+      "backend": "jax_cpu",
+      "implementation": "original_fixed_left_endpoint_serial",
+      "planned_action": "resolve_history_then_new_timing_with_group_budget",
+      "reuse_audit_status": "pending",
+      "execution_dependency_case_ids": [
+        "M_random_n36_d1_delta0p1_t10_seed42"
+      ],
+      "parameter_group_id": "cpu_pg_0f44848904d1518a",
+      "scale_order": 6,
+      "previous_scale_case_id": "M_random_n36_d1_delta0p1_t10_seed42",
+      "execution_dependency_semantics": "previous_scale_success_in_same_parameter_group",
+      "group_order": 4,
+      "historical_candidate_result": null,
+      "historical_candidate_status": "no_completed_candidate_registered",
+      "execution_mode": "history_subset_first_then_new_with_group_budget",
+      "new_run_allowed": true,
+      "history_audit_failure_action": null,
+      "case_deadline_policy": "inherit_group_remaining_budget",
+      "group_wall_budget_s": 360000,
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+      "numerical_validation": "not_run_by_design",
+      "success_statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized"
+      ],
+      "requested_timing_kind": "current_protocol_measurement",
+      "historical_stage_subset": null
+    }
+  ],
+  "revision": 7,
+  "variant": "two_week_full_scale_single_d_cpu_timing_sample2",
+  "revision_notes": "Retain 24 targets, d=1 and n=4,9,16,25,36,49. Reduce requested operators to sites [0,1] for n>=9 and keep all four sites at n=4, so the full-n cost is a two-site extrapolation rather than a five-site measurement. Retain protocol-qualified identities, returned-endpoint NaN-to-zero handling, unmodified versus sanitized classification, the 24+300+12-hour campaign and three 100-hour execution groups. Design only; no runner or numerical execution is changed by this file.",
+  "parameter_group_contract": {
+    "definition": "Fixed CPU implementation, physical parameters, protocol_id, precision, endpoint NaN policy, workload policy and group execution budget; only scale changes within a group.",
+    "key_excludes": [
+      "n",
+      "L",
+      "actual_sites",
+      "site_count",
+      "derived_x",
+      "repeat_id",
+      "analysis_category",
+      "case_id",
+      "campaign_start_at",
+      "group_start_at"
+    ],
+    "curved_key": "Use curvature_ratio=.5 and its x_derivation, not the scale-dependent raw x.",
+    "workload_key": "Use sites range(min(n,2)) with full_sites at n=4 and sample2 otherwise. Include the protocol_id and this scope policy in group/run identities.",
+    "budget_key": "Linear is historical_stage_subset_reuse_only with no new worker budget. Each other group has one total 100-hour window; it is not 100 hours per case.",
+    "analysis_categories": "groups.M describes the comparison matrix and is not a failure boundary.",
+    "scale_order_base": 1,
+    "dispatch_concurrency": 1,
+    "case_id_compatibility": "Original M IDs preserve physical-model naming only. protocol_id and timing kind distinguish fresh timing measurements from legacy historical stage subsets.",
+    "group_id_generation": "cpu_pg_ + first 16 hex characters of SHA256(json.dumps(key,sort_keys=True,separators=(comma,colon))).",
+    "ordered_case_ids_semantics": "Every case belongs to exactly one group; each group contains exactly n=4,9,16,25,36,49 in that order.",
+    "history_review_exception": "Audit linear records individually in setup; retain independently accepted subsets even if another scale is unresolved. No linear worker is permitted. Runnable groups advance on accepted unmodified/sanitized timing or accepted historical subsets.",
+    "backend_isolation": "Only the CPU timing campaign is active; future GPU work is deferred and creates no current execution dependency."
+  },
+  "failure_policy": {
+    "scope": "parameter_group",
+    "terminal_failure_statuses": [
+      "failed",
+      "input_validation_failed",
+      "device_mismatch",
+      "shape_mismatch",
+      "dtype_mismatch",
+      "inf_detected",
+      "solver_error",
+      "oom",
+      "memory_limit",
+      "memory_preflight_rejected",
+      "resource_rejected",
+      "disk_limit",
+      "interrupted"
+    ],
+    "terminal_failure_conditions": [
+      "Invalid declared input or required tensor shape/dtype/device",
+      "Inf in returned computational state or required output",
+      "Solver/runtime exception without a usable returned endpoint",
+      "Memory/disk/resource rejection or limit",
+      "Confirmed dead worker with incomplete result and no recorded budget termination"
+    ],
+    "on_terminal_failure": {
+      "failed_case": "Persist failure status, phase, scale, resource readings and raw error; preserve existing successful smaller-scale results.",
+      "remaining_cases_status": "skipped_after_group_failure",
+      "remaining_cases_fields": [
+        "parameter_group_id",
+        "blocked_by_case_id",
+        "reason",
+        "not_executed"
+      ],
+      "next_action": "After recording and cleanup within the active group budget, consider the next independent group only before the global compute deadline. Never transfer unused time or retry automatically.",
+      "automatic_retry": false,
+      "automatic_parameter_or_seed_change": false
+    },
+    "advancement_success": {
+      "statuses": [
+        "timing_completed_unmodified",
+        "timing_completed_sanitized",
+        "historical_stage_subset_verified"
+      ],
+      "requirements": [
+        "All currently requested site stages completed, or their selected legacy timing subset passed audit",
+        "Fresh timing reached stop_criterion_met under the active endpoint policy",
+        "No terminal Inf/solver/input/resource error",
+        "Repair records and timing kind preserved; sanitized completion is allowed without original-convergence certification"
+      ],
+      "history_exception": "historical_stage_subset_verified advances timing coverage only; it is not a fresh-protocol measurement or a numerical-accuracy certificate."
+    },
+    "non_failure_states": [
+      "pending",
+      "reuse_audit_pending",
+      "running",
+      "history_resolution_needed",
+      "budget_exhausted",
+      "skipped_after_group_budget",
+      "not_run_budget",
+      "global_budget_stop",
+      "timing_completed_unmodified",
+      "timing_completed_sanitized",
+      "historical_stage_subset_verified"
+    ],
+    "unconverged_active_case": "Within the inherited group/campaign budget, continue the current H stopping criterion without preset total flow-time/step limits. Returned NaNs follow nan_policy; at the wall deadline use budget_exhausted. No numerical-accuracy test is used to stop timing.",
+    "user_cancel": "CANCEL stops the active worker and the whole queue; it never starts another group, resets time, or reallocates budget.",
+    "recovery": {
+      "live_worker": "Do not duplicate or relaunch; reconnect monitoring using saved identities.",
+      "worker_state_unknown": "Hold dispatch while verifying process identity; never presume success.",
+      "confirmed_dead_incomplete_worker": "Persist interrupted, mark remaining group scales skipped_after_group_failure, then advance; no automatic retry.",
+      "terminal_cases": "Preserve unmodified/sanitized timing records, accepted historical subsets, failure/budget/skip outcomes and unresolved audits. Never rerun a terminal case or reset clocks on restart.",
+      "budget_clock": "Persist original t0, group activation times, deadlines and consumed wall ledgers. Recovery or a new scale never resets clocks; a documented budget termination stays budget_exhausted rather than interrupted."
+    },
+    "global_environment_unavailable": "Report readiness/global blockage without inventing numerical failure. Preparation and campaign clocks keep advancing; preserve unresolved history and unrun coverage at the relevant deadline.",
+    "on_budget_exhaustion": {
+      "active_case_status": "budget_exhausted",
+      "remaining_larger_same_group_status": "skipped_after_group_budget",
+      "numerical_failure": false,
+      "forbidden_relabels": [
+        "failed",
+        "not_converged"
+      ],
+      "next_action": "Preserve progress and cleanup; consider the next independent group within its own fixed 100-hour limit and the global deadline. No retry or transferred time."
+    },
+    "on_global_budget_stop": {
+      "controller_status": "global_budget_stop",
+      "active_case_status": "budget_exhausted",
+      "unrun_status": "not_run_budget",
+      "next_action": "Stop numerical dispatch globally and use the remaining reporting window.",
+      "numerical_failure": false
+    },
+    "history_resolution_needed": "A rejected or missing legacy stage subset is an unresolved timing audit, not numerical failure. Linear cannot launch a fallback worker; expose the coverage gap while preserving other accepted subsets.",
+    "nan_only_event": "Repair and record permitted returned-state NaNs, continue the current case, and do not skip larger scales solely because a repair occurred."
+  },
+  "parameter_groups": [
+    {
+      "group_id": "cpu_pg_5a40c7a9a89e69cf",
+      "key": {
+        "backend": "jax_cpu",
+        "implementation": "original_fixed_left_endpoint_serial",
+        "dim": 2,
+        "geometry": {
+          "boundary": "existing_2d_open_boundary",
+          "indexing": "row-major: i=row*L+col, row,col in 0..L-1",
+          "initial_state": "CDW: even flattened site indices occupied, odd indices empty",
+          "imbalance_normalization": "2/n; odd-n initial imbalance is (n+1)/n"
+        },
+        "precision": {
+          "h_dtype": "float32",
+          "forward_operator_dtype": "float32",
+          "time_evolution_dtype": "complex64",
+          "reverse_operator_dtype": "complex64"
+        },
+        "solver": "jax_odeint_dopri5",
+        "operator_h_mode": "fixed_left_endpoint",
+        "tolerances": {
+          "h_rtol": 1e-06,
+          "h_atol": 1e-06,
+          "o_rtol": 1e-06,
+          "o_atol": 1e-06
+        },
+        "cutoff": 0.001,
+        "grid": {
+          "name": "G0",
+          "points": 10000,
+          "initial_zero": true,
+          "log10_min": -3.0,
+          "log10_max": 3.0,
+          "construction": "[0.0] + logspace(-3, 3, 9999)",
+          "host_dtype": "float64"
+        },
+        "convergence": {
+          "criterion": "H2_offdiag_max <= cutoff on the current returned-endpoint state, after any recorded NaN-to-zero repair",
+          "record_H4_residual": false,
+          "until_converged": true,
+          "extension_step": 0.1,
+          "max_steps": null,
+          "max_flow_time": null,
+          "wall_timeout_s": null,
+          "wall_timeout_policy": "inherit_group_remaining_budget",
+          "wall_timeout_source": "parameter_group.budget.deadline; additionally bounded by campaign compute deadline",
+          "null_wall_timeout_semantics": "There is no independent per-case or per-n wall cap. A runnable case inherits its fixed-parameter group remaining budget and the campaign deadline; null does not mean unlimited wall time. Linear is historical-reuse-only and has no new worker budget.",
+          "until_converged_scope": "Within inherited group/campaign wall budgets, continue until the current-state H2 cutoff is met and requested operator work completes. A repaired H trajectory must not be certified as original H convergence.",
+          "on_wall_budget_exhaustion": "budget_exhausted; never relabel a scheduling budget stop as failed or not_converged",
+          "h4_diagnostic_policy": "Optional single diagnostic at the end, outside acceptance criteria; do not calculate heavy H4 residuals at every step.",
+          "on_nan_returned_state": "Apply nan_policy at allowed returned endpoints and continue; NaN repair alone does not fail or skip the group.",
+          "on_inf_computational_state": "Record inf_detected and terminate the case; do not replace Inf.",
+          "on_solver_exception": "Record solver_error and terminate without retry; a thrown solver exception is not a returned endpoint available for repair."
+        },
+        "workload_policy": {
+          "policy_id": "cpu_timing_first_min_n_2_sites",
+          "site_selection": "list(range(min(n,2)))",
+          "maximum_requested_site_count": 2,
+          "n_eq_4": {
+            "sites_scope": "full_sites",
+            "sites": [
+              0,
+              1,
+              2,
+              3
+            ]
+          },
+          "n_ge_9": {
+            "sites_scope": "sample2",
+            "sites": [
+              0,
+              1
+            ]
+          },
+          "sample2_is_formal_measurement": true,
+          "stage_requirement": "Complete the H stopping criterion under the active NaN policy, then every requested site completes forward flow, physical evolution, backward flow and density extraction.",
+          "global_imbalance_for_sample2": null,
+          "estimated_full_time_is_not_measured": true
+        },
+        "cpu_physical_cores": 64,
+        "cpu_optimizations": {
+          "checkpoint": false,
+          "compression": false,
+          "parallel_sites": false,
+          "pipeline": false
+        },
+        "potential": {
+          "layout": "linear",
+          "d": 1.0,
+          "W": null,
+          "seed": null,
+          "curvature_ratio": null,
+          "phase_row": null,
+          "phase_col": null,
+          "curvature_x_rule": null,
+          "qp_frequency_definition": null
+        },
+        "physical_parameters": {
+          "J": 1.0,
+          "delta": 0.1,
+          "t": 10.0
+        },
+        "execution_budget_policy": {
+          "policy_id": "cpu_full_scale_single_d_sample2_two_week_rev6",
+          "execution_mode": "historical_stage_subset_reuse_only",
+          "new_execution_group_budget_s": 0,
+          "individual_case_wall_cap_s": null,
+          "case_deadline_policy": "not_applicable_no_new_worker",
+          "scope": "All group workers, imports, JIT, H/O stages, output, dispatch, scheduling and cleanup are charged inside the group wall window."
+        },
+        "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+        "nan_policy_id": "returned_endpoint_nan_zero_v1",
+        "timing_protocol": "solver_wall_s_with_synchronization + stage_sum_s; worker wall separately for budget"
+      },
+      "priority": 1,
+      "category": "M",
+      "layout": "linear",
+      "status": "design_only",
+      "group_order": 1,
+      "n_values": [
+        4,
+        9,
+        16,
+        25,
+        36,
+        49
+      ],
+      "ordered_case_ids": [
+        "M_linear_n4_d1_delta0p1_t10",
+        "M_linear_n9_d1_delta0p1_t10",
+        "M_linear_n16_d1_delta0p1_t10",
+        "M_linear_n25_d1_delta0p1_t10",
+        "M_linear_n36_d1_delta0p1_t10",
+        "M_linear_n49_d1_delta0p1_t10"
+      ],
+      "scale_steps": [
+        {
+          "case_id": "M_linear_n4_d1_delta0p1_t10",
+          "n": 4,
+          "scale_order": 1,
+          "previous_scale_case_id": null,
+          "execution_dependency_case_ids": [],
+          "case_deadline_policy": "not_applicable_no_new_worker"
+        },
+        {
+          "case_id": "M_linear_n9_d1_delta0p1_t10",
+          "n": 9,
+          "scale_order": 2,
+          "previous_scale_case_id": "M_linear_n4_d1_delta0p1_t10",
+          "execution_dependency_case_ids": [
+            "M_linear_n4_d1_delta0p1_t10"
+          ],
+          "case_deadline_policy": "not_applicable_no_new_worker"
+        },
+        {
+          "case_id": "M_linear_n16_d1_delta0p1_t10",
+          "n": 16,
+          "scale_order": 3,
+          "previous_scale_case_id": "M_linear_n9_d1_delta0p1_t10",
+          "execution_dependency_case_ids": [
+            "M_linear_n9_d1_delta0p1_t10"
+          ],
+          "case_deadline_policy": "not_applicable_no_new_worker"
+        },
+        {
+          "case_id": "M_linear_n25_d1_delta0p1_t10",
+          "n": 25,
+          "scale_order": 4,
+          "previous_scale_case_id": "M_linear_n16_d1_delta0p1_t10",
+          "execution_dependency_case_ids": [
+            "M_linear_n16_d1_delta0p1_t10"
+          ],
+          "case_deadline_policy": "not_applicable_no_new_worker"
+        },
+        {
+          "case_id": "M_linear_n36_d1_delta0p1_t10",
+          "n": 36,
+          "scale_order": 5,
+          "previous_scale_case_id": "M_linear_n25_d1_delta0p1_t10",
+          "execution_dependency_case_ids": [
+            "M_linear_n25_d1_delta0p1_t10"
+          ],
+          "case_deadline_policy": "not_applicable_no_new_worker"
+        },
+        {
+          "case_id": "M_linear_n49_d1_delta0p1_t10",
+          "n": 49,
+          "scale_order": 6,
+          "previous_scale_case_id": "M_linear_n36_d1_delta0p1_t10",
+          "execution_dependency_case_ids": [
+            "M_linear_n36_d1_delta0p1_t10"
+          ],
+          "case_deadline_policy": "not_applicable_no_new_worker"
+        }
+      ],
+      "case_count": 6,
+      "optional": false,
+      "execution_mode": "historical_stage_subset_reuse_only",
+      "candidate_reuse_count": 6,
+      "candidate_new_count_if_history_audits_pass": 0,
+      "actual_new_run_count": null,
+      "actual_reuse_count": null,
+      "budget": {
+        "new_execution_budget_hours": 0,
+        "new_execution_budget_s": 0,
+        "group_start_at": null,
+        "deadline_at": null,
+        "consumed_wall_s": 0,
+        "start_definition": "No new worker is allowed; audit six historical stage subsets in preparation.",
+        "deadline_rule": "preparation review occurs before t0+24h; no numerical worker deadline exists because no new worker is allowed",
+        "case_deadline_rule": "no new execution",
+        "scope": "All dispatch, CPU worker import/JIT, H/O/physical/density work, NaN checking/repair, output, recovery, scheduling and cleanup inside the same group wall window.",
+        "recovery": "Persist original group start, deadline and consumed ledger. Controller restart, reconnect, interrupted monitoring or a new scale never resets the budget.",
+        "unused_budget_transfer_allowed": false,
+        "automatic_retry_allowed": false
+      },
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1"
+    },
+    {
+      "group_id": "cpu_pg_c6a5a7157d4648a7",
+      "key": {
+        "backend": "jax_cpu",
+        "implementation": "original_fixed_left_endpoint_serial",
+        "dim": 2,
+        "geometry": {
+          "boundary": "existing_2d_open_boundary",
+          "indexing": "row-major: i=row*L+col, row,col in 0..L-1",
+          "initial_state": "CDW: even flattened site indices occupied, odd indices empty",
+          "imbalance_normalization": "2/n; odd-n initial imbalance is (n+1)/n"
+        },
+        "precision": {
+          "h_dtype": "float32",
+          "forward_operator_dtype": "float32",
+          "time_evolution_dtype": "complex64",
+          "reverse_operator_dtype": "complex64"
+        },
+        "solver": "jax_odeint_dopri5",
+        "operator_h_mode": "fixed_left_endpoint",
+        "tolerances": {
+          "h_rtol": 1e-06,
+          "h_atol": 1e-06,
+          "o_rtol": 1e-06,
+          "o_atol": 1e-06
+        },
+        "cutoff": 0.001,
+        "grid": {
+          "name": "G0",
+          "points": 10000,
+          "initial_zero": true,
+          "log10_min": -3.0,
+          "log10_max": 3.0,
+          "construction": "[0.0] + logspace(-3, 3, 9999)",
+          "host_dtype": "float64"
+        },
+        "convergence": {
+          "criterion": "H2_offdiag_max <= cutoff on the current returned-endpoint state, after any recorded NaN-to-zero repair",
+          "record_H4_residual": false,
+          "until_converged": true,
+          "extension_step": 0.1,
+          "max_steps": null,
+          "max_flow_time": null,
+          "wall_timeout_s": null,
+          "wall_timeout_policy": "inherit_group_remaining_budget",
+          "wall_timeout_source": "parameter_group.budget.deadline; additionally bounded by campaign compute deadline",
+          "null_wall_timeout_semantics": "There is no independent per-case or per-n wall cap. A runnable case inherits its fixed-parameter group remaining budget and the campaign deadline; null does not mean unlimited wall time. Linear is historical-reuse-only and has no new worker budget.",
+          "until_converged_scope": "Within inherited group/campaign wall budgets, continue until the current-state H2 cutoff is met and requested operator work completes. A repaired H trajectory must not be certified as original H convergence.",
+          "on_wall_budget_exhaustion": "budget_exhausted; never relabel a scheduling budget stop as failed or not_converged",
+          "h4_diagnostic_policy": "Optional single diagnostic at the end, outside acceptance criteria; do not calculate heavy H4 residuals at every step.",
+          "on_nan_returned_state": "Apply nan_policy at allowed returned endpoints and continue; NaN repair alone does not fail or skip the group.",
+          "on_inf_computational_state": "Record inf_detected and terminate the case; do not replace Inf.",
+          "on_solver_exception": "Record solver_error and terminate without retry; a thrown solver exception is not a returned endpoint available for repair."
+        },
+        "workload_policy": {
+          "policy_id": "cpu_timing_first_min_n_2_sites",
+          "site_selection": "list(range(min(n,2)))",
+          "maximum_requested_site_count": 2,
+          "n_eq_4": {
+            "sites_scope": "full_sites",
+            "sites": [
+              0,
+              1,
+              2,
+              3
+            ]
+          },
+          "n_ge_9": {
+            "sites_scope": "sample2",
+            "sites": [
+              0,
+              1
+            ]
+          },
+          "sample2_is_formal_measurement": true,
+          "stage_requirement": "Complete the H stopping criterion under the active NaN policy, then every requested site completes forward flow, physical evolution, backward flow and density extraction.",
+          "global_imbalance_for_sample2": null,
+          "estimated_full_time_is_not_measured": true
+        },
+        "cpu_physical_cores": 64,
+        "cpu_optimizations": {
+          "checkpoint": false,
+          "compression": false,
+          "parallel_sites": false,
+          "pipeline": false
+        },
+        "potential": {
+          "layout": "curved",
+          "d": 1.0,
+          "W": null,
+          "seed": null,
+          "curvature_ratio": 0.5,
+          "phase_row": null,
+          "phase_col": null,
+          "curvature_x_rule": "x=kappa*d*n*n/(n-1)",
+          "qp_frequency_definition": null
+        },
+        "physical_parameters": {
+          "J": 1.0,
+          "delta": 0.1,
+          "t": 10.0
+        },
+        "execution_budget_policy": {
+          "policy_id": "cpu_full_scale_single_d_sample2_two_week_rev6",
+          "execution_mode": "history_subset_first_then_new_with_group_budget",
+          "new_execution_group_budget_s": 360000,
+          "individual_case_wall_cap_s": null,
+          "case_deadline_policy": "inherit_group_remaining_budget",
+          "scope": "All group workers, imports, JIT, H/O stages, output, dispatch, scheduling and cleanup are charged inside the group wall window."
+        },
+        "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+        "nan_policy_id": "returned_endpoint_nan_zero_v1",
+        "timing_protocol": "solver_wall_s_with_synchronization + stage_sum_s; worker wall separately for budget"
+      },
+      "priority": 2,
+      "category": "M",
+      "layout": "curved",
+      "status": "design_only",
+      "group_order": 2,
+      "n_values": [
+        4,
+        9,
+        16,
+        25,
+        36,
+        49
+      ],
+      "ordered_case_ids": [
+        "M_curved_n4_d1_delta0p1_t10_k0p5",
+        "M_curved_n9_d1_delta0p1_t10_k0p5",
+        "M_curved_n16_d1_delta0p1_t10_k0p5",
+        "M_curved_n25_d1_delta0p1_t10_k0p5",
+        "M_curved_n36_d1_delta0p1_t10_k0p5",
+        "M_curved_n49_d1_delta0p1_t10_k0p5"
+      ],
+      "scale_steps": [
+        {
+          "case_id": "M_curved_n4_d1_delta0p1_t10_k0p5",
+          "n": 4,
+          "scale_order": 1,
+          "previous_scale_case_id": null,
+          "execution_dependency_case_ids": [],
+          "case_deadline_policy": "inherit_group_remaining_budget"
+        },
+        {
+          "case_id": "M_curved_n9_d1_delta0p1_t10_k0p5",
+          "n": 9,
+          "scale_order": 2,
+          "previous_scale_case_id": "M_curved_n4_d1_delta0p1_t10_k0p5",
+          "execution_dependency_case_ids": [
+            "M_curved_n4_d1_delta0p1_t10_k0p5"
+          ],
+          "case_deadline_policy": "inherit_group_remaining_budget"
+        },
+        {
+          "case_id": "M_curved_n16_d1_delta0p1_t10_k0p5",
+          "n": 16,
+          "scale_order": 3,
+          "previous_scale_case_id": "M_curved_n9_d1_delta0p1_t10_k0p5",
+          "execution_dependency_case_ids": [
+            "M_curved_n9_d1_delta0p1_t10_k0p5"
+          ],
+          "case_deadline_policy": "inherit_group_remaining_budget"
+        },
+        {
+          "case_id": "M_curved_n25_d1_delta0p1_t10_k0p5",
+          "n": 25,
+          "scale_order": 4,
+          "previous_scale_case_id": "M_curved_n16_d1_delta0p1_t10_k0p5",
+          "execution_dependency_case_ids": [
+            "M_curved_n16_d1_delta0p1_t10_k0p5"
+          ],
+          "case_deadline_policy": "inherit_group_remaining_budget"
+        },
+        {
+          "case_id": "M_curved_n36_d1_delta0p1_t10_k0p5",
+          "n": 36,
+          "scale_order": 5,
+          "previous_scale_case_id": "M_curved_n25_d1_delta0p1_t10_k0p5",
+          "execution_dependency_case_ids": [
+            "M_curved_n25_d1_delta0p1_t10_k0p5"
+          ],
+          "case_deadline_policy": "inherit_group_remaining_budget"
+        },
+        {
+          "case_id": "M_curved_n49_d1_delta0p1_t10_k0p5",
+          "n": 49,
+          "scale_order": 6,
+          "previous_scale_case_id": "M_curved_n36_d1_delta0p1_t10_k0p5",
+          "execution_dependency_case_ids": [
+            "M_curved_n36_d1_delta0p1_t10_k0p5"
+          ],
+          "case_deadline_policy": "inherit_group_remaining_budget"
+        }
+      ],
+      "case_count": 6,
+      "optional": false,
+      "execution_mode": "history_subset_first_then_new_with_group_budget",
+      "candidate_reuse_count": 0,
+      "candidate_new_count_if_history_audits_pass": 6,
+      "actual_new_run_count": null,
+      "actual_reuse_count": null,
+      "budget": {
+        "new_execution_budget_hours": 100,
+        "new_execution_budget_s": 360000,
+        "group_start_at": null,
+        "deadline_at": null,
+        "consumed_wall_s": 0,
+        "start_definition": "Persist the first group activation before dispatch/preflight; every scale and repair continues inside that original 100-hour window.",
+        "deadline_rule": "min(original_group_start_at + 100 hours, campaign_t0 + 324 hours)",
+        "case_deadline_rule": "Every case inherits this group deadline and remaining ledger; do not assign a fresh 100-hour budget per scale.",
+        "scope": "All dispatch, CPU worker import/JIT, H/O/physical/density work, NaN checking/repair, output, recovery, scheduling and cleanup inside the same group wall window.",
+        "recovery": "Persist original group start, deadline and consumed ledger. Controller restart, reconnect, interrupted monitoring or a new scale never resets the budget.",
+        "unused_budget_transfer_allowed": false,
+        "automatic_retry_allowed": false
+      },
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1"
+    },
+    {
+      "group_id": "cpu_pg_f86e12ea4d2bf7aa",
+      "key": {
+        "backend": "jax_cpu",
+        "implementation": "original_fixed_left_endpoint_serial",
+        "dim": 2,
+        "geometry": {
+          "boundary": "existing_2d_open_boundary",
+          "indexing": "row-major: i=row*L+col, row,col in 0..L-1",
+          "initial_state": "CDW: even flattened site indices occupied, odd indices empty",
+          "imbalance_normalization": "2/n; odd-n initial imbalance is (n+1)/n"
+        },
+        "precision": {
+          "h_dtype": "float32",
+          "forward_operator_dtype": "float32",
+          "time_evolution_dtype": "complex64",
+          "reverse_operator_dtype": "complex64"
+        },
+        "solver": "jax_odeint_dopri5",
+        "operator_h_mode": "fixed_left_endpoint",
+        "tolerances": {
+          "h_rtol": 1e-06,
+          "h_atol": 1e-06,
+          "o_rtol": 1e-06,
+          "o_atol": 1e-06
+        },
+        "cutoff": 0.001,
+        "grid": {
+          "name": "G0",
+          "points": 10000,
+          "initial_zero": true,
+          "log10_min": -3.0,
+          "log10_max": 3.0,
+          "construction": "[0.0] + logspace(-3, 3, 9999)",
+          "host_dtype": "float64"
+        },
+        "convergence": {
+          "criterion": "H2_offdiag_max <= cutoff on the current returned-endpoint state, after any recorded NaN-to-zero repair",
+          "record_H4_residual": false,
+          "until_converged": true,
+          "extension_step": 0.1,
+          "max_steps": null,
+          "max_flow_time": null,
+          "wall_timeout_s": null,
+          "wall_timeout_policy": "inherit_group_remaining_budget",
+          "wall_timeout_source": "parameter_group.budget.deadline; additionally bounded by campaign compute deadline",
+          "null_wall_timeout_semantics": "There is no independent per-case or per-n wall cap. A runnable case inherits its fixed-parameter group remaining budget and the campaign deadline; null does not mean unlimited wall time. Linear is historical-reuse-only and has no new worker budget.",
+          "until_converged_scope": "Within inherited group/campaign wall budgets, continue until the current-state H2 cutoff is met and requested operator work completes. A repaired H trajectory must not be certified as original H convergence.",
+          "on_wall_budget_exhaustion": "budget_exhausted; never relabel a scheduling budget stop as failed or not_converged",
+          "h4_diagnostic_policy": "Optional single diagnostic at the end, outside acceptance criteria; do not calculate heavy H4 residuals at every step.",
+          "on_nan_returned_state": "Apply nan_policy at allowed returned endpoints and continue; NaN repair alone does not fail or skip the group.",
+          "on_inf_computational_state": "Record inf_detected and terminate the case; do not replace Inf.",
+          "on_solver_exception": "Record solver_error and terminate without retry; a thrown solver exception is not a returned endpoint available for repair."
+        },
+        "workload_policy": {
+          "policy_id": "cpu_timing_first_min_n_2_sites",
+          "site_selection": "list(range(min(n,2)))",
+          "maximum_requested_site_count": 2,
+          "n_eq_4": {
+            "sites_scope": "full_sites",
+            "sites": [
+              0,
+              1,
+              2,
+              3
+            ]
+          },
+          "n_ge_9": {
+            "sites_scope": "sample2",
+            "sites": [
+              0,
+              1
+            ]
+          },
+          "sample2_is_formal_measurement": true,
+          "stage_requirement": "Complete the H stopping criterion under the active NaN policy, then every requested site completes forward flow, physical evolution, backward flow and density extraction.",
+          "global_imbalance_for_sample2": null,
+          "estimated_full_time_is_not_measured": true
+        },
+        "cpu_physical_cores": 64,
+        "cpu_optimizations": {
+          "checkpoint": false,
+          "compression": false,
+          "parallel_sites": false,
+          "pipeline": false
+        },
+        "potential": {
+          "layout": "QPgolden",
+          "d": 1.0,
+          "W": null,
+          "seed": null,
+          "curvature_ratio": null,
+          "phase_row": 0.0,
+          "phase_col": 0.0,
+          "curvature_x_rule": null,
+          "qp_frequency_definition": {
+            "row": "1/((1+sqrt(5))/2)",
+            "col": "1/(1+sqrt(2))"
+          }
+        },
+        "physical_parameters": {
+          "J": 1.0,
+          "delta": 0.1,
+          "t": 10.0
+        },
+        "execution_budget_policy": {
+          "policy_id": "cpu_full_scale_single_d_sample2_two_week_rev6",
+          "execution_mode": "history_subset_first_then_new_with_group_budget",
+          "new_execution_group_budget_s": 360000,
+          "individual_case_wall_cap_s": null,
+          "case_deadline_policy": "inherit_group_remaining_budget",
+          "scope": "All group workers, imports, JIT, H/O stages, output, dispatch, scheduling and cleanup are charged inside the group wall window."
+        },
+        "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+        "nan_policy_id": "returned_endpoint_nan_zero_v1",
+        "timing_protocol": "solver_wall_s_with_synchronization + stage_sum_s; worker wall separately for budget"
+      },
+      "priority": 3,
+      "category": "M",
+      "layout": "QPgolden",
+      "status": "design_only",
+      "group_order": 3,
+      "n_values": [
+        4,
+        9,
+        16,
+        25,
+        36,
+        49
+      ],
+      "ordered_case_ids": [
+        "M_QPgolden_n4_d1_delta0p1_t10_q0",
+        "M_QPgolden_n9_d1_delta0p1_t10_q0",
+        "M_QPgolden_n16_d1_delta0p1_t10_q0",
+        "M_QPgolden_n25_d1_delta0p1_t10_q0",
+        "M_QPgolden_n36_d1_delta0p1_t10_q0",
+        "M_QPgolden_n49_d1_delta0p1_t10_q0"
+      ],
+      "scale_steps": [
+        {
+          "case_id": "M_QPgolden_n4_d1_delta0p1_t10_q0",
+          "n": 4,
+          "scale_order": 1,
+          "previous_scale_case_id": null,
+          "execution_dependency_case_ids": [],
+          "case_deadline_policy": "inherit_group_remaining_budget"
+        },
+        {
+          "case_id": "M_QPgolden_n9_d1_delta0p1_t10_q0",
+          "n": 9,
+          "scale_order": 2,
+          "previous_scale_case_id": "M_QPgolden_n4_d1_delta0p1_t10_q0",
+          "execution_dependency_case_ids": [
+            "M_QPgolden_n4_d1_delta0p1_t10_q0"
+          ],
+          "case_deadline_policy": "inherit_group_remaining_budget"
+        },
+        {
+          "case_id": "M_QPgolden_n16_d1_delta0p1_t10_q0",
+          "n": 16,
+          "scale_order": 3,
+          "previous_scale_case_id": "M_QPgolden_n9_d1_delta0p1_t10_q0",
+          "execution_dependency_case_ids": [
+            "M_QPgolden_n9_d1_delta0p1_t10_q0"
+          ],
+          "case_deadline_policy": "inherit_group_remaining_budget"
+        },
+        {
+          "case_id": "M_QPgolden_n25_d1_delta0p1_t10_q0",
+          "n": 25,
+          "scale_order": 4,
+          "previous_scale_case_id": "M_QPgolden_n16_d1_delta0p1_t10_q0",
+          "execution_dependency_case_ids": [
+            "M_QPgolden_n16_d1_delta0p1_t10_q0"
+          ],
+          "case_deadline_policy": "inherit_group_remaining_budget"
+        },
+        {
+          "case_id": "M_QPgolden_n36_d1_delta0p1_t10_q0",
+          "n": 36,
+          "scale_order": 5,
+          "previous_scale_case_id": "M_QPgolden_n25_d1_delta0p1_t10_q0",
+          "execution_dependency_case_ids": [
+            "M_QPgolden_n25_d1_delta0p1_t10_q0"
+          ],
+          "case_deadline_policy": "inherit_group_remaining_budget"
+        },
+        {
+          "case_id": "M_QPgolden_n49_d1_delta0p1_t10_q0",
+          "n": 49,
+          "scale_order": 6,
+          "previous_scale_case_id": "M_QPgolden_n36_d1_delta0p1_t10_q0",
+          "execution_dependency_case_ids": [
+            "M_QPgolden_n36_d1_delta0p1_t10_q0"
+          ],
+          "case_deadline_policy": "inherit_group_remaining_budget"
+        }
+      ],
+      "case_count": 6,
+      "optional": false,
+      "execution_mode": "history_subset_first_then_new_with_group_budget",
+      "candidate_reuse_count": 0,
+      "candidate_new_count_if_history_audits_pass": 6,
+      "actual_new_run_count": null,
+      "actual_reuse_count": null,
+      "budget": {
+        "new_execution_budget_hours": 100,
+        "new_execution_budget_s": 360000,
+        "group_start_at": null,
+        "deadline_at": null,
+        "consumed_wall_s": 0,
+        "start_definition": "Persist the first group activation before dispatch/preflight; every scale and repair continues inside that original 100-hour window.",
+        "deadline_rule": "min(original_group_start_at + 100 hours, campaign_t0 + 324 hours)",
+        "case_deadline_rule": "Every case inherits this group deadline and remaining ledger; do not assign a fresh 100-hour budget per scale.",
+        "scope": "All dispatch, CPU worker import/JIT, H/O/physical/density work, NaN checking/repair, output, recovery, scheduling and cleanup inside the same group wall window.",
+        "recovery": "Persist original group start, deadline and consumed ledger. Controller restart, reconnect, interrupted monitoring or a new scale never resets the budget.",
+        "unused_budget_transfer_allowed": false,
+        "automatic_retry_allowed": false
+      },
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1"
+    },
+    {
+      "group_id": "cpu_pg_0f44848904d1518a",
+      "key": {
+        "backend": "jax_cpu",
+        "implementation": "original_fixed_left_endpoint_serial",
+        "dim": 2,
+        "geometry": {
+          "boundary": "existing_2d_open_boundary",
+          "indexing": "row-major: i=row*L+col, row,col in 0..L-1",
+          "initial_state": "CDW: even flattened site indices occupied, odd indices empty",
+          "imbalance_normalization": "2/n; odd-n initial imbalance is (n+1)/n"
+        },
+        "precision": {
+          "h_dtype": "float32",
+          "forward_operator_dtype": "float32",
+          "time_evolution_dtype": "complex64",
+          "reverse_operator_dtype": "complex64"
+        },
+        "solver": "jax_odeint_dopri5",
+        "operator_h_mode": "fixed_left_endpoint",
+        "tolerances": {
+          "h_rtol": 1e-06,
+          "h_atol": 1e-06,
+          "o_rtol": 1e-06,
+          "o_atol": 1e-06
+        },
+        "cutoff": 0.001,
+        "grid": {
+          "name": "G0",
+          "points": 10000,
+          "initial_zero": true,
+          "log10_min": -3.0,
+          "log10_max": 3.0,
+          "construction": "[0.0] + logspace(-3, 3, 9999)",
+          "host_dtype": "float64"
+        },
+        "convergence": {
+          "criterion": "H2_offdiag_max <= cutoff on the current returned-endpoint state, after any recorded NaN-to-zero repair",
+          "record_H4_residual": false,
+          "until_converged": true,
+          "extension_step": 0.1,
+          "max_steps": null,
+          "max_flow_time": null,
+          "wall_timeout_s": null,
+          "wall_timeout_policy": "inherit_group_remaining_budget",
+          "wall_timeout_source": "parameter_group.budget.deadline; additionally bounded by campaign compute deadline",
+          "null_wall_timeout_semantics": "There is no independent per-case or per-n wall cap. A runnable case inherits its fixed-parameter group remaining budget and the campaign deadline; null does not mean unlimited wall time. Linear is historical-reuse-only and has no new worker budget.",
+          "until_converged_scope": "Within inherited group/campaign wall budgets, continue until the current-state H2 cutoff is met and requested operator work completes. A repaired H trajectory must not be certified as original H convergence.",
+          "on_wall_budget_exhaustion": "budget_exhausted; never relabel a scheduling budget stop as failed or not_converged",
+          "h4_diagnostic_policy": "Optional single diagnostic at the end, outside acceptance criteria; do not calculate heavy H4 residuals at every step.",
+          "on_nan_returned_state": "Apply nan_policy at allowed returned endpoints and continue; NaN repair alone does not fail or skip the group.",
+          "on_inf_computational_state": "Record inf_detected and terminate the case; do not replace Inf.",
+          "on_solver_exception": "Record solver_error and terminate without retry; a thrown solver exception is not a returned endpoint available for repair."
+        },
+        "workload_policy": {
+          "policy_id": "cpu_timing_first_min_n_2_sites",
+          "site_selection": "list(range(min(n,2)))",
+          "maximum_requested_site_count": 2,
+          "n_eq_4": {
+            "sites_scope": "full_sites",
+            "sites": [
+              0,
+              1,
+              2,
+              3
+            ]
+          },
+          "n_ge_9": {
+            "sites_scope": "sample2",
+            "sites": [
+              0,
+              1
+            ]
+          },
+          "sample2_is_formal_measurement": true,
+          "stage_requirement": "Complete the H stopping criterion under the active NaN policy, then every requested site completes forward flow, physical evolution, backward flow and density extraction.",
+          "global_imbalance_for_sample2": null,
+          "estimated_full_time_is_not_measured": true
+        },
+        "cpu_physical_cores": 64,
+        "cpu_optimizations": {
+          "checkpoint": false,
+          "compression": false,
+          "parallel_sites": false,
+          "pipeline": false
+        },
+        "potential": {
+          "layout": "random",
+          "d": 1.0,
+          "W": null,
+          "seed": 42,
+          "curvature_ratio": null,
+          "phase_row": null,
+          "phase_col": null,
+          "curvature_x_rule": null,
+          "qp_frequency_definition": null
+        },
+        "physical_parameters": {
+          "J": 1.0,
+          "delta": 0.1,
+          "t": 10.0
+        },
+        "execution_budget_policy": {
+          "policy_id": "cpu_full_scale_single_d_sample2_two_week_rev6",
+          "execution_mode": "history_subset_first_then_new_with_group_budget",
+          "new_execution_group_budget_s": 360000,
+          "individual_case_wall_cap_s": null,
+          "case_deadline_policy": "inherit_group_remaining_budget",
+          "scope": "All group workers, imports, JIT, H/O stages, output, dispatch, scheduling and cleanup are charged inside the group wall window."
+        },
+        "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+        "nan_policy_id": "returned_endpoint_nan_zero_v1",
+        "timing_protocol": "solver_wall_s_with_synchronization + stage_sum_s; worker wall separately for budget"
+      },
+      "priority": 4,
+      "category": "M",
+      "layout": "random",
+      "status": "design_only",
+      "group_order": 4,
+      "n_values": [
+        4,
+        9,
+        16,
+        25,
+        36,
+        49
+      ],
+      "ordered_case_ids": [
+        "M_random_n4_d1_delta0p1_t10_seed42",
+        "M_random_n9_d1_delta0p1_t10_seed42",
+        "M_random_n16_d1_delta0p1_t10_seed42",
+        "M_random_n25_d1_delta0p1_t10_seed42",
+        "M_random_n36_d1_delta0p1_t10_seed42",
+        "M_random_n49_d1_delta0p1_t10_seed42"
+      ],
+      "scale_steps": [
+        {
+          "case_id": "M_random_n4_d1_delta0p1_t10_seed42",
+          "n": 4,
+          "scale_order": 1,
+          "previous_scale_case_id": null,
+          "execution_dependency_case_ids": [],
+          "case_deadline_policy": "inherit_group_remaining_budget"
+        },
+        {
+          "case_id": "M_random_n9_d1_delta0p1_t10_seed42",
+          "n": 9,
+          "scale_order": 2,
+          "previous_scale_case_id": "M_random_n4_d1_delta0p1_t10_seed42",
+          "execution_dependency_case_ids": [
+            "M_random_n4_d1_delta0p1_t10_seed42"
+          ],
+          "case_deadline_policy": "inherit_group_remaining_budget"
+        },
+        {
+          "case_id": "M_random_n16_d1_delta0p1_t10_seed42",
+          "n": 16,
+          "scale_order": 3,
+          "previous_scale_case_id": "M_random_n9_d1_delta0p1_t10_seed42",
+          "execution_dependency_case_ids": [
+            "M_random_n9_d1_delta0p1_t10_seed42"
+          ],
+          "case_deadline_policy": "inherit_group_remaining_budget"
+        },
+        {
+          "case_id": "M_random_n25_d1_delta0p1_t10_seed42",
+          "n": 25,
+          "scale_order": 4,
+          "previous_scale_case_id": "M_random_n16_d1_delta0p1_t10_seed42",
+          "execution_dependency_case_ids": [
+            "M_random_n16_d1_delta0p1_t10_seed42"
+          ],
+          "case_deadline_policy": "inherit_group_remaining_budget"
+        },
+        {
+          "case_id": "M_random_n36_d1_delta0p1_t10_seed42",
+          "n": 36,
+          "scale_order": 5,
+          "previous_scale_case_id": "M_random_n25_d1_delta0p1_t10_seed42",
+          "execution_dependency_case_ids": [
+            "M_random_n25_d1_delta0p1_t10_seed42"
+          ],
+          "case_deadline_policy": "inherit_group_remaining_budget"
+        },
+        {
+          "case_id": "M_random_n49_d1_delta0p1_t10_seed42",
+          "n": 49,
+          "scale_order": 6,
+          "previous_scale_case_id": "M_random_n36_d1_delta0p1_t10_seed42",
+          "execution_dependency_case_ids": [
+            "M_random_n36_d1_delta0p1_t10_seed42"
+          ],
+          "case_deadline_policy": "inherit_group_remaining_budget"
+        }
+      ],
+      "case_count": 6,
+      "optional": false,
+      "execution_mode": "history_subset_first_then_new_with_group_budget",
+      "candidate_reuse_count": 2,
+      "candidate_new_count_if_history_audits_pass": 4,
+      "actual_new_run_count": null,
+      "actual_reuse_count": null,
+      "budget": {
+        "new_execution_budget_hours": 100,
+        "new_execution_budget_s": 360000,
+        "group_start_at": null,
+        "deadline_at": null,
+        "consumed_wall_s": 0,
+        "start_definition": "Persist the first group activation before dispatch/preflight; every scale and repair continues inside that original 100-hour window.",
+        "deadline_rule": "min(original_group_start_at + 100 hours, campaign_t0 + 324 hours)",
+        "case_deadline_rule": "Every case inherits this group deadline and remaining ledger; do not assign a fresh 100-hour budget per scale.",
+        "scope": "All dispatch, CPU worker import/JIT, H/O/physical/density work, NaN checking/repair, output, recovery, scheduling and cleanup inside the same group wall window.",
+        "recovery": "Persist original group start, deadline and consumed ledger. Controller restart, reconnect, interrupted monitoring or a new scale never resets the budget.",
+        "unused_budget_transfer_allowed": false,
+        "automatic_retry_allowed": false
+      },
+      "protocol_id": "cpu_timing_sample2_nan_zero_v1"
+    }
+  ],
+  "revision_archive": {
+    "json": "test_imb/configs/cpu_gpu_parameter_plan_20261102_rev5_fullscale_strict.json",
+    "csv": "test_imb/reports/cpu_gpu_parameter_matrix_20261102_rev5_fullscale_strict.csv",
+    "revision": 5,
+    "overwrite_existing_archive": false,
+    "earlier_revision4_json": "test_imb/configs/cpu_gpu_parameter_plan_20261102_rev4_full.json",
+    "earlier_revision4_csv": "test_imb/reports/cpu_gpu_parameter_matrix_20261102_rev4_full.csv"
+  },
+  "budget_contract": {
+    "policy_id": "cpu_full_scale_single_d_sample2_two_week_rev6",
+    "authorization": "The user retains all scales at d=1, requests at most two measured operators and CPU timing-only NaN continuation. The existing two-week deadline remains: preparation 24h, three group windows totaling 300h, report 12h.",
+    "status": "design_only_not_started",
+    "campaign_start_at": null,
+    "campaign_start_definition": "Persist immutable t0 once when formal preparation/audit starts. Editing this design does not start t0.",
+    "campaign_total_days": 14,
+    "campaign_total_hours": 336,
+    "campaign_total_s": 1209600,
+    "phase_allocations": {
+      "setup": {
+        "budget_hours": 24,
+        "budget_s": 86400,
+        "deadline_offset_hours": 24,
+        "deadline_offset_s": 86400,
+        "scope": "Minimal CPU input/device/shape/dtype and controller readiness, shared input preparation, and historical stage-subset audit; no numerical-accuracy gate is required."
+      },
+      "compute": {
+        "budget_hours": 300,
+        "budget_s": 1080000,
+        "deadline_offset_hours": 324,
+        "deadline_offset_s": 1166400,
+        "scope": "At most 100h each for curved, QPgolden and random, including all workers, NaN detection/repair, scheduling, recovery, output and cleanup."
+      },
+      "report": {
+        "budget_hours": 12,
+        "budget_s": 43200,
+        "deadline_offset_hours": 336,
+        "deadline_offset_s": 1209600,
+        "scope": "Report unmodified, sanitized, historical-derived, failed, budget-exhausted, skipped, audit-unresolved and unrun timing targets separately."
+      }
+    },
+    "setup_deadline_at": null,
+    "compute_deadline_at": null,
+    "campaign_deadline_at": null,
+    "reuse_only_layouts": [
+      "linear"
+    ],
+    "reuse_only_new_execution_budget_s": 0,
+    "new_execution_group_order": [
+      "curved",
+      "QPgolden",
+      "random"
+    ],
+    "new_execution_group_budget_hours": 100,
+    "new_execution_group_budget_s": 360000,
+    "new_execution_group_count": 3,
+    "combined_group_budget_hours": 300,
+    "combined_group_budget_s": 1080000,
+    "individual_case_wall_caps": null,
+    "individual_case_wall_caps_semantics": "No per-scale or independent per-case wall cap. Every runnable case inherits the remaining budget and deadline of its single fixed-parameter group.",
+    "group_deadline_rule": "min(original_group_activation_time + 360000 seconds, campaign_t0 + 1166400 seconds)",
+    "group_accounting_scope": "Elapsed group wall time, including dispatch/preflight, all worker import/JIT/H/O/density/output stages, scheduling, monitoring gaps, recovery and cleanup. Persist both the elapsed ledger and the immutable deadline; consume budget until cleanup is complete.",
+    "case_deadline_rule": "Use the active group deadline and remaining ledger. A new scale, reuse decision or controller recovery never creates a fresh time allowance.",
+    "dispatch_concurrency": 1,
+    "admission_rule": "Dispatch only an authorized case after its previous scale reaches an accepted timing completion or historical-stage-subset gate, with positive group budget and time before t0+324h. Never dispatch a reuse-only linear worker or silently rerun unresolved known history.",
+    "unused_budget_transfer_allowed": false,
+    "unused_budget_policy": "An early finish or historical reuse may shorten the campaign but never expands another group beyond its own 100 hours, reopens a stopped group, or authorizes a retry.",
+    "on_group_budget_exhaustion": {
+      "active_case_status": "budget_exhausted",
+      "remaining_larger_same_group_status": "skipped_after_group_budget",
+      "action": "Stop and record the active worker, retain progress and measured partial stages, then consider the next independent group under its original budget and the global deadline. No automatic retry."
+    },
+    "on_global_compute_deadline": {
+      "active_case_status": "budget_exhausted",
+      "active_reason": "campaign_compute_deadline",
+      "remaining_active_group_status": "skipped_after_group_budget",
+      "remaining_other_groups_status": "not_run_budget",
+      "controller_status": "global_budget_stop",
+      "action": "Stop the entire numerical queue and enter reporting; never start another group after t0+324h."
+    },
+    "on_setup_deadline_without_readiness": "Stop numerical dispatch plans and record unrun readiness/history gaps explicitly; preserve the unchanged campaign deadline and report them. Do not consume a fictitious successful measurement.",
+    "budget_is_numerical_failure": false,
+    "forbidden_budget_relabels": [
+      "failed",
+      "not_converged"
+    ],
+    "recovery_policy": "Persist t0, original group starts, group deadlines, consumed ledgers and terminal states. Recovery, monitoring gaps, resume and dispatch of the next scale never reset deadlines or spent budget.",
+    "historical_reuse_policy": "Audit selected H plus first min(n,2) complete site timing subsets. Accepted legacy evidence is historical_stage_subset, never new two-site whole-worker timing. Linear remains reuse-only; random n=4/9 are pending candidates. Rejected history becomes history_resolution_needed with no silent fallback.",
+    "completion_promise": "Conclude and summarize the timing campaign inside the unchanged two-week scheduling window. It does not guarantee 24 normal/unmodified successes or numerical correctness; external readiness limitations and repaired computation paths remain explicit.",
+    "user_cancel": "CANCEL stops the active worker and the whole queue; it never advances another group, resets time or reallocates budget.",
+    "protocol_id": "cpu_timing_sample2_nan_zero_v1"
+  },
+  "historical_runtime_reference": {
+    "role": "historical_stage_subset_same_size_linear_d1_reference_only",
+    "timing_kind": "historical_stage_subset",
+    "derived_timing": true,
+    "protocol_requested": "cpu_timing_sample2_nan_zero_v1",
+    "source_parameters": {
+      "layout": "linear",
+      "d": 1.0,
+      "J": 1.0,
+      "delta": 0.1,
+      "t": 10.0,
+      "machine": "cuda-dev-chenxi; dual AMD EPYC 7532; configured 64 physical cores, affinity 0..63"
+    },
+    "formula": "source H_s + sum(source first min(n,2) complete site total_s)",
+    "per_n": [
+      {
+        "n": 4,
+        "requested_sites": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "source_original_site_count": 4,
+        "H_s": 7.154898601998866,
+        "selected_site_total_s": [
+          15.658101850000094,
+          14.593153547999464,
+          14.498318583999207,
+          14.611178211000151
+        ],
+        "derived_stage_sum_s": 66.51565079499778,
+        "source_result": "test_imb/reports/linear_cpu_single_gpu_20261025/data/raw_runs/ppi_cpu_baseline_20261020_now/results/L2_n4/run1_full/result.json"
+      },
+      {
+        "n": 9,
+        "requested_sites": [
+          0,
+          1
+        ],
+        "source_original_site_count": 9,
+        "H_s": 54.04108372299925,
+        "selected_site_total_s": [
+          73.5728089209988,
+          72.36714715499875
+        ],
+        "derived_stage_sum_s": 199.9810397989968,
+        "source_result": "test_imb/reports/linear_cpu_single_gpu_20261025/data/raw_runs/ppi_cpu_baseline_20261020_now/results/L3_n9/run1_full/result.json"
+      },
+      {
+        "n": 16,
+        "requested_sites": [
+          0,
+          1
+        ],
+        "source_original_site_count": 16,
+        "H_s": 266.60536935299933,
+        "selected_site_total_s": [
+          278.7427715369995,
+          289.6517509080004
+        ],
+        "derived_stage_sum_s": 834.9998917979992,
+        "source_result": "test_imb/reports/linear_cpu_single_gpu_20261025/data/raw_runs/ppi_cpu_baseline_20261020_now/results/L4_n16/run1_full/result.json"
+      },
+      {
+        "n": 25,
+        "requested_sites": [
+          0,
+          1
+        ],
+        "source_original_site_count": 10,
+        "H_s": 1936.1322700880119,
+        "selected_site_total_s": [
+          1969.0031130040006,
+          1965.1582667570037
+        ],
+        "derived_stage_sum_s": 5870.293649849016,
+        "source_result": "test_imb/reports/linear_cpu_single_gpu_20261025/data/raw_runs/ppi_cpu_baseline_20261021_10sites/results/L5_n25/run1_site_count/result.json"
+      },
+      {
+        "n": 36,
+        "requested_sites": [
+          0,
+          1
+        ],
+        "source_original_site_count": 10,
+        "H_s": 12180.578668361006,
+        "selected_site_total_s": [
+          7385.983305230999,
+          7273.551627471999
+        ],
+        "derived_stage_sum_s": 26840.113601064004,
+        "source_result": "test_imb/reports/linear_cpu_single_gpu_20261025/data/raw_runs/ppi_cpu_baseline_20261021_10sites/results/L6_n36/run1_site_count/result.json"
+      },
+      {
+        "n": 49,
+        "requested_sites": [
+          0,
+          1
+        ],
+        "source_original_site_count": 10,
+        "H_s": 58694.86054071601,
+        "selected_site_total_s": [
+          18553.367755565996,
+          18340.419097166014
+        ],
+        "derived_stage_sum_s": 95588.64739344802,
+        "source_result": "test_imb/reports/linear_cpu_single_gpu_20261025/data/raw_runs/ppi_cpu_baseline_20261021_10sites/results/L7_n49/run1_site_count/result.json"
+      }
+    ],
+    "single_full_scale_curve_derived_s": 129400.55122675303,
+    "single_full_scale_curve_derived_hours": 35.94459756298695,
+    "four_curves_no_reuse_derived_hours": 143.7783902519478,
+    "four_curves_no_reuse_derived_days": 5.990766260497825,
+    "after_linear_six_reused_derived_hours": 107.83379268896086,
+    "after_linear_six_reused_derived_days": 4.493074695373369,
+    "after_linear_six_and_random_two_reused_derived_hours": 107.75976583046251,
+    "after_linear_six_and_random_two_reused_derived_days": 4.489990242935938,
+    "subtraction_policy": "All scenario arithmetic uses these linear same-size stage subsets. Removing random n=4/9 candidates subtracts the corresponding linear reference, without mixing actual random timing values.",
+    "new_protocol_solver_wall_s": null,
+    "new_protocol_worker_wall_s": null,
+    "includes_new_nan_policy_cost": false,
+    "is_prediction": false,
+    "is_upper_bound": false,
+    "limitations": "These are historical stage sums, not fresh two-site solver/worker wall measurements. They exclude global startup/finalization and new NaN-policy costs. Other potentials may need different convergence work; after any repair the path may differ, so no assumption is made that sanitized runs retain these costs."
+  },
+  "historical_random_difficulty": {
+    "parameters": {
+      "layout": "random",
+      "d": 1.0,
+      "seed": 42,
+      "delta": 0.1,
+      "t": 10.0
+    },
+    "records": [
+      {
+        "n": 16,
+        "source": "test_imb/results/random_cpu_single_gpu_lab_20261025/collected_20261030/ppi_random_baseline_resume_20261025/cpu_full/L4_n16/run1_full/measurement.json",
+        "historical_status": "failed",
+        "historical_stop_reason": "flow_grid_exhausted",
+        "flow_time_reached": 1000.0,
+        "H2_offdiag_max": 0.0010474147275090218,
+        "H4_offdiag_max": 0.0555853433907032,
+        "completed_sites": [],
+        "historical_wall_s": 524.0402743039886
+      },
+      {
+        "n": 25,
+        "source": "test_imb/results/random_cpu_single_gpu_lab_20261025/collected_20261030/ppi_random_baseline_resume_20261025/cpu_10sites/L5_n25/run1_site_count/measurement.json",
+        "historical_status": "failed",
+        "historical_stop_reason": "flow_grid_exhausted",
+        "flow_time_reached": 1000.0,
+        "H2_offdiag_max": 0.01989404670894146,
+        "H4_offdiag_max": 163.8678741455078,
+        "completed_sites": [],
+        "historical_wall_s": 9736.31612308597
+      },
+      {
+        "n": 36,
+        "source": "test_imb/results/random_cpu_single_gpu_lab_20261025/collected_20261030/ppi_random_baseline_resume_20261025/cpu_10sites/L6_n36/run1_site_count/measurement.json",
+        "historical_status": "failed",
+        "historical_stop_reason": "flow_grid_exhausted",
+        "flow_time_reached": 1000.0,
+        "H2_offdiag_max": 0.0035006245598196983,
+        "H4_offdiag_max": 3.466226100921631,
+        "completed_sites": [],
+        "historical_wall_s": 43149.94410685904
+      }
+    ],
+    "interpretation": "Old G0 exhaustion records had H2 above cutoff and no completed sites. They cannot supply accepted operator timing subsets. They document difficulty only: current execution continues within the fixed group window, with the explicit returned-NaN policy, and neither original convergence nor sanitized runtime is predicted from those records.",
+    "schedule_consequence": "Keep the full random scale ladder in the plan, place its group last, and apply current-run small-scale failure/budget propagation. Do not reduce precision or skip its unresolved gate to reach larger scales."
+  },
+  "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+  "run_identity_contract": {
+    "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+    "required_fields": [
+      "case_id",
+      "protocol_id",
+      "backend",
+      "implementation",
+      "input_sha256",
+      "n",
+      "sites",
+      "precision",
+      "tolerances",
+      "grid_policy",
+      "convergence_policy",
+      "nan_policy",
+      "timing_scope"
+    ],
+    "case_id_alone_is_sufficient": false,
+    "same_case_id_across_protocols": "Original M case IDs retain physical-model identity only. They do not authorize whole-run reuse across different requested sites or NaN policies.",
+    "exact_new_protocol_reuse": "Requires a matching protocol-qualified identity, actual input identity, requested sites, timing scope and recorded completion semantics.",
+    "legacy_evidence_route": "Old records without this protocol_id can only enter through the separately labelled historical_stage_subset audit. Do not relabel their original solver/worker wall time as a new two-site measurement."
+  },
+  "nan_policy": {
+    "policy_id": "returned_endpoint_nan_zero_v1",
+    "enabled": true,
+    "authorization": "Explicit user request for CPU timing continuation",
+    "allowed_repair_phases": [
+      "hamiltonian_endpoint",
+      "operator_forward_endpoint",
+      "physical_time_output",
+      "operator_backward_endpoint",
+      "density_scalar"
+    ],
+    "location": "Only after an ODE endpoint, physical-time output or density scalar has been returned, and before that result is used by the next outer stage or stopping-criterion check.",
+    "real_rule": "Replace each NaN-valued scalar/coefficient with dtype-preserving zero.",
+    "complex_rule": "If either real or imaginary component is NaN, replace the entire coefficient with dtype-preserving 0+0j, subject to the Inf precedence rule.",
+    "inf_precedence": "Detect Inf in computational state/required output first. Any Inf, including a coefficient that also contains NaN, terminates as inf_detected; never erase or coerce Inf through a NaN replacement.",
+    "rhs_internal_modification_allowed": false,
+    "adaptive_solver_internal_repair_allowed": false,
+    "retry_on_nan_or_exception": false,
+    "input_artifact_rewrite_allowed": false,
+    "solver_exception_rule": "If the solver raises without returning an endpoint, retain solver_error; do not retry or fabricate an endpoint.",
+    "stop_criterion_rule": "After an allowed H repair, compute the usual H2 cutoff on the repaired current state and record stop_criterion_met separately from original_h_converged.",
+    "counting": "Count repaired scalar coefficients, including one count for a repaired complex coefficient, summed over all repair events. Also record event count and per-phase counts.",
+    "logging": "Record total and per-phase NaN counts, first occurrence phase/outer step/site/elapsed time, h_was_repaired, and the affected state dtype/shape. No need to store entire large state arrays in logs.",
+    "timing_rule": "Include detection/repair in total timings; record feasible detection_s/repair_s subtimers without subtracting them.",
+    "completion_rule": "If all requested stages finish with zero repairs, use timing_completed_unmodified; if one or more repairs occurred and all requested stages finish, use timing_completed_sanitized. Both advance the CPU timing group.",
+    "sanitized_interpretation": "Sanitized full timing measures a modified computation path. Only the recorded prefix before the first repair belongs to the unmodified path; never certify original-algorithm convergence, full-work extrapolation or a GPU speed ratio from the sanitized result."
+  },
+  "result_contract": {
+    "protocol_id": "cpu_timing_sample2_nan_zero_v1",
+    "numerical_validation": "not_run_by_design",
+    "required_timing_fields": [
+      "solver_wall_s",
+      "stage_sum_s",
+      "worker_wall_s",
+      "H_s",
+      "site_timings",
+      "nan_detection_s_when_feasible",
+      "nan_repair_s_when_feasible",
+      "unmodified_prefix_wall_s_until_first_repair"
+    ],
+    "required_nan_fields": [
+      "nan_count_total",
+      "nan_repair_event_count",
+      "nan_count_by_phase",
+      "first_nan_phase",
+      "first_nan_step",
+      "first_nan_site",
+      "first_nan_elapsed_s",
+      "h_was_repaired"
+    ],
+    "required_completion_fields": [
+      "protocol_id",
+      "timing_kind",
+      "requested_sites",
+      "completed_sites",
+      "status",
+      "stop_criterion_met",
+      "original_h_converged",
+      "numerical_validation"
+    ],
+    "fresh_timing_kind": "current_protocol_measurement",
+    "historical_timing_kind": "historical_stage_subset",
+    "fresh_completed_statuses": [
+      "timing_completed_unmodified",
+      "timing_completed_sanitized"
+    ],
+    "original_h_converged_rule": "If any H coefficient was repaired, original_h_converged=null. If H was never repaired, report its original H2 cutoff result; repairs confined to O/physical evolution/density do not erase a valid original H convergence record.",
+    "stop_criterion_met_rule": "Report whether the active current-state stopping criterion was reached. Reaching it after H repair is not proof of original H convergence.",
+    "original_full_path_qualified_rule": "Only timing_completed_unmodified can describe the complete unmodified path; no numerical/physical accuracy certification is run in this campaign.",
+    "sanitized_estimate_rule": "If any phase was repaired, original_algorithm_estimated_full_stage_sum_s=null even when all requested sites complete.",
+    "partial_rule": "On budget/exception/resource stops retain completed stage and prefix timing, but do not mark incomplete requested work timing_completed.",
+    "historical_record_rule": "Set timing_kind=historical_stage_subset and derived_timing=true, retain source paths/scope and selected sites, and expose derived stage_sum_s. Current-protocol solver_wall_s and worker_wall_s are null.",
+    "required_work_fields": [
+      "actual_H_outer_intervals",
+      "flow_time_reached",
+      "ode_calls_by_phase",
+      "nfe_when_available"
+    ],
+    "work_count_semantics": "Record actual outer integration intervals, reached flow endpoint and solver-call counts per H/forward/backward phase. ode_calls counts calls, not adaptive RHS evaluations. If the backend does not expose NFE, store nfe=null with availability=false; never substitute ode_calls for NFE.",
+    "nfe_unavailable_default": null
+  },
+  "cpu_execution_checks": {
+    "purpose": "Minimal checks needed to execute and interpret CPU timing safely, without numerical-accuracy gates.",
+    "required": [
+      "Valid declared model parameters and shared input identity",
+      "Expected tensor shapes and declared dtypes",
+      "CPU backend/device selection",
+      "Requested site indices and stage availability",
+      "Memory/resource and persistent group/campaign budgets",
+      "Inf detection in returned computational state and required outputs",
+      "Solver/runtime exceptions and worker liveness"
+    ],
+    "nan_handling": "Use nan_policy at allowed returned endpoints; NaN repair alone is not a terminal failure.",
+    "numerical_validation": "not_run_by_design",
+    "h4_diagnostic": "Optional once at completion, with no acceptance threshold. Diagnostic cost remains in the timer scope where executed; record its presence for comparability."
+  },
+  "future_gpu": {
+    "status": "future_deferred",
+    "blocks_current_cpu_execution": false,
+    "current_pairing_or_accuracy_gates": false,
+    "note": "Future comparisons need a separately specified protocol and qualification process. Sanitized CPU timings cannot be used to certify an original-algorithm GPU speed ratio."
+  }
+}

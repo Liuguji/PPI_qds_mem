@@ -1,0 +1,14 @@
+{
+  "n": 4,
+  "dim": 2,
+  "dis_type": "linear",
+  "dis": 1.0,
+  "J": 1.0,
+  "delta": 0.1,
+  "seed": 42,
+  "lmax": 0.15,
+  "qmax": 8,
+  "cutoff": 1e-12,
+  "ckpt_step": 3,
+  "t_val": 0.3
+}

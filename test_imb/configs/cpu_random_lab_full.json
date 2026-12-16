@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "dim": 2,
+  "L_values": [
+    1,
+    2,
+    3,
+    4
+  ],
+  "dis_type": "random",
+  "d": 1.0,
+  "J": 1.0,
+  "delta": 0.1,
+  "seed": 42,
+  "t_val": 10.0,
+  "grid": {
+    "points": 10000,
+    "log10_min": -3.0,
+    "log10_max": 3.0,
+    "initial_zero": true
+  },
+  "cutoff": 0.001,
+  "h_rtol": 1e-06,
+  "h_atol": 1e-06,
+  "o_rtol": 1e-06,
+  "o_atol": 1e-06,
+  "physical_cores": 64,
+  "repeats": 1,
+  "full_timeout_s": 18000,
+  "allow_predicted_sampling": false,
+  "sample_timeout_s": 900,
+  "gate_timeout_s": 600,
+  "memory_fraction": 0.7,
+  "memory_max_gib": 350,
+  "sample_interval_s": 0.5,
+  "progress_interval_s": 2.0,
+  "require_converged": true,
+  "optimizations": {
+    "checkpoint": false,
+    "compression": false,
+    "parallel_sites": false,
+    "pipeline": false
+  }
+}

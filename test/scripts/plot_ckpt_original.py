@@ -5,7 +5,7 @@ import numpy as np
 
 # ================= 配置区域 =================
 # 请将此处修改为包含 original/ 和 ckpt/ 文件夹的实际路径
-BASE_DIR = '/root/zyk/PPI/PPI-Quantum_Dynamics/test/bench/20260109-050450'
+BASE_DIR = os.environ.get('QDS_CKPT_BENCH_DIR', 'results/checkpoint_benchmark')
 
 # 系统尺寸列表 (L)
 L_VALUES = [3, 4, 5, 6, 7, 8]
