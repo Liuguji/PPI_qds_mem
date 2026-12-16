@@ -1,0 +1,168 @@
+--- a/flow_imb_optimized/pipeline.py
++++ b/flow_imb_optimized/pipeline.py
+@@ -1231,11 +1231,34 @@
+     # one host-side sequence.  Remote ODEs still have independent workers;
+     # their D2D inputs are submitted by the transfer worker.
+     h_compute_condition = threading.Condition()
+-    h_compute_progress = {'submitted': -1}
++    lookahead = os.environ.get('QDS_N64_H_LOOKAHEAD', 'off') if reverse_eta_broadcast else 'off'
++    if lookahead not in ('off', 'early', 'tail8'):
++        raise ValueError('QDS_N64_H_LOOKAHEAD must be off, early or tail8')
++    if lookahead != 'off' and (detached_h or segment_slots != 2):
++        raise ValueError('H lookahead requires the fixed eta owner and two segment credits')
++    h_compute_progress = {'submitted': -1, 'tail_permit': 0}
++
++    def h_admitted(pos):
++        if lookahead == 'early':
++            return True
++        if lookahead == 'tail8':
++            return pos <= h_compute_progress['tail_permit']
++        return detached_h or h_compute_progress['submitted'] >= pos - 1
++
++    def admit_after_tail(pos):
++        with h_compute_condition:
++            h_compute_progress['tail_permit'] = pos + 1
++            h_compute_condition.notify_all()
+     h_submitted_through = {'position': -1}
+     compute_locks = [threading.Lock() for _ in reverse_devices]
+     h_streams = [stream_h if dev == device_h else torch.cuda.Stream(device=dev)
+                  for dev in reverse_devices]
++    # Keep the existing rank-zero O stream and its initial-state lifetime handoff.
++    # Only dense H replay moves. The single producer keeps derivative/step history sequential.
++    h_compute_locks = compute_locks
++    if lookahead != 'off':
++        h_streams[0] = torch.cuda.Stream(device=device_h)
++        h_compute_locks = [threading.Lock(), *compute_locks[1:]]
+     h_copy_streams = [torch.cuda.Stream(device=dev) for dev in reverse_devices]
+     h_send_streams = [torch.cuda.Stream(device=dev) for dev in reverse_devices]
+     copy_h = torch.cuda.Stream(device=device_h)
+@@ -1253,6 +1276,13 @@
+     for dev, copy_stream in zip(reverse_devices, copy_streams):
+         copy_stream.wait_stream(torch.cuda.current_stream(dev))
+     _handoff_operator_states(reverse_devices, operator_streams, operator_states)
++    # A shared GPU timestamp origin keeps inter-stream deltas signed without
++    # assuming that an event on H was submitted after the preceding O ended.
++    h_timing_origin = None
++    if reverse_eta_broadcast:
++        h_timing_origin = torch.cuda.Event(enable_timing=True)
++        h_timing_origin.record(operator_streams[0])
++        h_streams[0].wait_event(h_timing_origin)
+ 
+     # 函数作用：在显式复制 stream 上把张量复制到目标卡，用于锚点、迁移和结果。
+     def _copy_device_tensor(value, target_rank, target_stream):
+@@ -1407,8 +1437,7 @@
+                     stream_h = h_streams[h_rank]
+                     torch.cuda.set_device(producer_device)
+                     with h_compute_condition:
+-                        while (not detached_h and h_compute_progress['submitted'] < pos - 1
+-                               and not stop.is_set()):
++                        while not h_admitted(pos) and not stop.is_set():
+                             h_compute_condition.wait(timeout=0.1)
+                         if stop.is_set():
+                             return
+@@ -1428,7 +1457,7 @@
+                     prefetch_wait_s = 0.0
+                     checkpoint_ready = None
+                     lock_started = time.perf_counter()
+-                    with compute_locks[h_rank], torch.cuda.stream(stream_h):
++                    with h_compute_locks[h_rank], torch.cuda.stream(stream_h):
+                         compute_lock_wait_s = time.perf_counter() - lock_started
+                         prepare_begin = torch.cuda.Event(enable_timing=True)
+                         prepare_begin.record(stream_h)
+@@ -1595,7 +1624,9 @@
+                         for rank, inbox in enumerate(inboxes):
+                             device_queues[rank].put((pos, inbox, h_ready, replay_times, plan))
+                         eta_started = time.perf_counter()
+-                        record = eta_exchange.submit_segment(segment_h, h_ready, replay_times, plan, inboxes)
++                        admit_next = functools.partial(admit_after_tail, pos) if lookahead == 'tail8' else None
++                        record = eta_exchange.submit_segment(segment_h, h_ready, replay_times, plan,
++                                                             inboxes, on_tail=admit_next)
+                         transfer_stats['d2d_bytes'] += record['eta_d2d_bytes']
+                         record.update(eta_plan_and_dispatch_wall_s=time.perf_counter() - eta_started,
+                                       d2d_submit_started_s=eta_started - reverse_started,
+@@ -1843,6 +1874,10 @@
+                             max(0.0, previous_end.elapsed_time(wait_begin) / 1000.0)),
+                         between_segments_s=(0.0 if previous_finished is None else
+                             max(0.0, metrics['started_s'] - previous_finished)))
++                    if h_timing_origin is not None and rank == 0:
++                        metrics['_owner_o_window'] = (
++                            h_timing_origin.elapsed_time(begin) / 1000.,
++                            h_timing_origin.elapsed_time(end) / 1000.)
+                     previous_end, previous_finished = end, finished
+                     result = (rank, finished - metrics['started_s'], *result[2:])
+                     del task, segment
+@@ -1856,6 +1891,7 @@
+     finalized_segments = 0
+     producer_finished = False
+     previous_r_end_events = [None] * len(reverse_devices)
++    previous_owner_o_window = None
+     # R's local ODE is submitted by _producer; launching a second R operator
+     # worker would reintroduce the host handoff this path is designed to avoid.
+     h_rank = reverse_devices.index(device_h)
+@@ -1873,7 +1909,7 @@
+         """Collect measurements after completion without gating other cards."""
+         # 所有消费者完成后才能读本段 CUDA 计时并归还共享名额。
+         # 其他卡可在此前独立提交后续段。
+-        nonlocal reverse_ode_s, h_error, h_scaled_error, eta_d2d_gpu_s
++        nonlocal reverse_ode_s, h_error, h_scaled_error, eta_d2d_gpu_s, previous_owner_o_window
+         nonlocal reverse_h_recompute_short, reverse_h_recompute_short_first_segment
+         producer_record, results = entry['producer'], entry['results']
+         measurements = [result[6] for result in results]
+@@ -1892,8 +1928,25 @@
+                               for pair in producer_record.pop('_d2d_events')]
+         checkpoint_on_compute = producer_record.pop('_checkpoint_on_compute')
+         stage_time = producer_record.pop('_checkpoint_stage')
+-        r_between_segments_gpu_s = (0.0 if previous_r_end_event is None else
+-                                    max(0.0, previous_r_end_event.elapsed_time(prepare_begin) / 1000.0))
++        if h_timing_origin is not None:
++            h_start = h_timing_origin.elapsed_time(prepare_begin) / 1000.
++            h_end = h_timing_origin.elapsed_time(h_done) / 1000.
++            o_start, o_end = measurements[h_rank].pop('_owner_o_window')
++            lead = overlap = r_between_segments_gpu_s = 0.
++            if previous_owner_o_window is not None:
++                prev_start, prev_end = previous_owner_o_window
++                lead = prev_end - h_start
++                overlap = max(0., min(prev_end, h_end) - max(prev_start, h_start))
++                r_between_segments_gpu_s = max(0., -lead)
++            previous_owner_o_window = (o_start, o_end)
++            producer_record.update(h_lookahead=lookahead,
++                h_prepare_begin_from_origin_s=h_start, h_prepare_end_from_origin_s=h_end,
++                owner_o_begin_from_origin_s=o_start, owner_o_end_from_origin_s=o_end,
++                h_prepare_overlap_prev_owner_o_gpu_s=overlap,
++                h_prepare_lead_over_prev_owner_o_end_gpu_s=lead)
++        else:
++            r_between_segments_gpu_s = (0.0 if previous_r_end_event is None else
++                                        max(0.0, previous_r_end_event.elapsed_time(prepare_begin) / 1000.0))
+         previous_r_end_events[h_rank] = measurements[h_rank]['_compute_end']
+         h_prepare_s = prepare_begin.elapsed_time(h_done) / 1000.0
+         h_cycle_s = prepare_begin.elapsed_time(measurements[h_rank]['_compute_end']) / 1000.0
+@@ -2148,6 +2201,7 @@
+         'd2d_destination_order': 'fixed_reverse_device_order',
+         'completion_policy': 'cuda_events_with_separate_observer_threads',
+         'per_segment_global_barrier': False,
++        'h_lookahead': lookahead,
+         'peak_inflight_segments': int(peak_inflight_count),
+         'peak_resident_segments_per_gpu': list(peak_resident_segments),
+         'rebalance_rendezvous': [],
+--- a/flow_imb_optimized/eta_pipeline.py
++++ b/flow_imb_optimized/eta_pipeline.py
+@@ -53,7 +53,7 @@
+             v.record_stream(self.send_stream)
+         return local, begin, end
+ 
+-    def submit_segment(self, segment, h_ready, times, plan, inboxes):
++    def submit_segment(self, segment, h_ready, times, plan, inboxes, *, on_tail=None):
+         """Run the H controller at the baseline right anchors, across segment boundaries."""
+         copies = [[] for _ in self.devices]
+         h_counts, decisions = [], []
+@@ -86,7 +86,10 @@
+             self.producer.wait_event(h_ready)
+             for value in segment:
+                 value.record_stream(self.producer)
++            tail_index = min(8, len(times) - 1) - 1
+             for local in reversed(range(len(times) - 1)):
++                if on_tail is not None and local == tail_index:
++                    on_tail()
+                 index = plan['reverse_left'] + local + 1 - plan['start']
+                 anchor = tuple(value[index] for value in segment)
+                 decisions.append([])

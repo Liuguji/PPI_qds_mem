@@ -1,0 +1,63 @@
+{
+  "n": 49,
+  "model": {
+    "dim": 2,
+    "dis_type": "linear",
+    "d": 1.0,
+    "J": 1.0,
+    "delta": 0.1,
+    "seed": 42
+  },
+  "settings": {
+    "gpu_ids": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "operator_counts": [
+      11,
+      12,
+      13,
+      13
+    ],
+    "forward_executor": "eta",
+    "segment_slots": 2,
+    "max_segment_slots": 2,
+    "cutoff": 0.001,
+    "rtol": 1e-06,
+    "atol": 1e-06,
+    "t_val": 10.0,
+    "solver": "dopri5",
+    "flow_grid_size": 10000,
+    "flow_lmin": 0.001,
+    "flow_lmax": 1000.0,
+    "ode_error_control": "hamiltonian",
+    "check_operator_finite": true,
+    "check_backward_h": false,
+    "diagnostics": true,
+    "return_operators": false,
+    "prefetch": true,
+    "async_checkpoint_d2h": true,
+    "ckpt_step": 40,
+    "checkpoint_prefetch_slots": 4,
+    "checkpoint_prefetch_ahead": 1,
+    "checkpoint_compression": "auto",
+    "compression_device": "auto",
+    "compression_coo_encoding": "sliced",
+    "compression_phase_aware": true,
+    "adaptive_checkpoint": false,
+    "adaptive_scheduling": false,
+    "h_recompute_policy": "current",
+    "multigpu_trial_graph": false,
+    "retry_joint_on_failure": false,
+    "reverse_eta_broadcast": true
+  },
+  "allocator": "expandable_segments:True",
+  "tf32": false,
+  "runner": "d1f04da41b86564dade9a73faf14ea196ae3cfc0a3cd03b4432572b837c0a497",
+  "helper_sha256": {
+    "run_case.py": "b670f3547623893a194c089a2fc52587eb3f81e584546526e8cf9704c8b6daae",
+    "compare.py": "5c972e35db20b4dcd54d99df37dcb59c84de34de800898c7f65c1affbabce3c5"
+  }
+}

@@ -1,0 +1,40 @@
+--- a/flow_imb_optimized/pipeline.py
++++ b/flow_imb_optimized/pipeline.py
+@@ -20,7 +20,7 @@
+ 
+ import os, functools, time, threading, queue
+ from concurrent.futures import ThreadPoolExecutor
+-from contextlib import contextmanager
++from contextlib import contextmanager, nullcontext
+ from .torch_flow import (
+     _ex_helper_torch, _no_helper_torch,
+ )
+@@ -1247,8 +1247,9 @@
+     copy_h = torch.cuda.Stream(device=device_h)
+     send_h = torch.cuda.Stream(device=device_h)
+     copy_streams = [torch.cuda.Stream(device=dev) for dev in reverse_devices]
++    overlap_h = reverse_eta_broadcast and segment_slots > 1
+     operator_streams = [h_streams[rank] if detached_h else
+-                        (stream_h if dev == device_h else torch.cuda.Stream(device=dev))
++                        (stream_h if dev == device_h and not overlap_h else torch.cuda.Stream(device=dev))
+                         for rank, dev in enumerate(reverse_devices)]
+     for rank, dev in enumerate(reverse_devices):
+         for local_stream in (h_streams[rank], h_copy_streams[rank], h_send_streams[rank]):
+@@ -1413,7 +1414,7 @@
+                     stream_h = h_streams[h_rank]
+                     torch.cuda.set_device(producer_device)
+                     with h_compute_condition:
+-                        while (not detached_h and h_compute_progress['submitted'] < pos - 1
++                        while (not overlap_h and not detached_h and h_compute_progress['submitted'] < pos - 1
+                                and not stop.is_set()):
+                             h_compute_condition.wait(timeout=0.1)
+                         if stop.is_set():
+@@ -1434,7 +1435,7 @@
+                     prefetch_wait_s = 0.0
+                     checkpoint_ready = None
+                     lock_started = time.perf_counter()
+-                    with compute_locks[h_rank], torch.cuda.stream(stream_h):
++                    with (nullcontext() if overlap_h else compute_locks[h_rank]), torch.cuda.stream(stream_h):
+                         compute_lock_wait_s = time.perf_counter() - lock_started
+                         prepare_begin = torch.cuda.Event(enable_timing=True)
+                         prepare_begin.record(stream_h)

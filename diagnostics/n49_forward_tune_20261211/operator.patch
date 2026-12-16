@@ -1,0 +1,119 @@
+--- a/flow_imb_optimized/forward_eta.py
++++ b/flow_imb_optimized/forward_eta.py
+@@ -4,7 +4,7 @@
+ 
+ import torch
+ 
+-from .stage_eta import produce_forward_eta_interval, replay_forward_eta_packet
++from .stage_eta import ForwardReplayWorkspace, produce_forward_eta_interval, replay_forward_eta_packet
+ 
+ 
+ def _operators_finite(operators):
+@@ -33,6 +33,7 @@
+         self.check_finite = check_finite
+         self.history = None
+         self.o_fsal = [None] * len(devices)
++        self.replay_workspaces = [ForwardReplayWorkspace() for _ in devices]
+         self.pending = deque()
+         self.o_error = None
+         self.metrics = dict(intervals=0, h_rhs_nfe=0, o_rhs_nfe_by_rank=[0] * len(devices),
+@@ -75,7 +76,8 @@
+                 value.record_stream(stream)
+             operators, nfe, self.o_fsal[rank] = replay_forward_eta_packet(
+                 tuple(self.states[rank][2:]), payload, flags, self.masks[rank][1],
+-                optimizations=self.options, initial_f0=self.o_fsal[rank])
++                optimizations=self.options, initial_f0=self.o_fsal[rank],
++                _workspace=self.replay_workspaces[rank])
+             self.states[rank][2:] = operators
+             self.metrics['o_rhs_nfe_by_rank'][rank] += nfe
+             if final and self.check_finite and not _operators_finite(operators):
+@@ -167,6 +169,7 @@
+             self.pending.clear()
+             self.history = None
+             self.o_fsal.clear()
++            self.replay_workspaces.clear()
+             self.o_error = None
+             # The pipeline keeps the executor for its counters into reverse
+             # flow. It owns the state list and may now release its forward H/O.
+--- a/flow_imb_optimized/stage_eta.py
++++ b/flow_imb_optimized/stage_eta.py
+@@ -147,15 +147,24 @@
+     return endpoint, calls
+ 
+ 
+-@torch.no_grad()
+-def replay_forward_eta_packet(operators, payload, flags, no, *, optimizations, initial_f0=None):
++class ForwardReplayWorkspace:
++    """Private to one fixed shard on its single ordered consumer stream."""
++    def __init__(self):
++        self.endpoint = None
++        self.stages = None
++
++
++@torch.no_grad()
++def replay_forward_eta_packet(operators, payload, flags, no, *, optimizations, initial_f0=None,
++                              _workspace=None):
+     """Return the real operator endpoint, actual O NFE, and its FSAL derivative."""
+     if len(operators) != 2:
+         raise ValueError('Forward stage-eta replay requires real O2/O4')
+-    return _replay(operators, payload, flags, no, optimizations, initial_f0, forward=True)
+-
+-
+-def _replay(operators, payload, flags, no, config, initial_f0, *, forward):
++    return _replay(operators, payload, flags, no, optimizations, initial_f0, forward=True,
++                   workspace=_workspace)
++
++
++def _replay(operators, payload, flags, no, config, initial_f0, *, forward, workspace=None):
+     config = OptimizationOptions.from_value(config)
+     eta2, eta4, weights = payload
+     fresh = int(initial_f0 is None)
+@@ -164,11 +173,19 @@
+             or weights.numel() != 21*len(flags)):
+         raise ValueError('Stage-eta packet does not match its DOPRI5 decisions')
+     shapes = tuple(x.shape for x in operators)
+-    current = torch.cat([x.reshape(-1) for x in operators])
+-    k = torch.empty((7, current.numel()), device=current.device, dtype=current.dtype)
++    if workspace is None:
++        current = torch.cat([x.reshape(-1) for x in operators])
++        k = torch.empty((7, current.numel()), device=current.device, dtype=current.dtype)
++    else:
++        # The previous endpoint already backs the component views in the shard.
++        if workspace.endpoint is None:
++            workspace.endpoint = torch.cat([x.reshape(-1) for x in operators])
++            workspace.stages = workspace.endpoint.new_empty((6, workspace.endpoint.numel()))
++        current = workspace.endpoint
++        k = workspace.stages
+     if initial_f0 is None:
+         _operator_rhs(eta2[0], eta4[0], current, no, k[0], shapes, config.operator_out)
+-    else:
++    elif workspace is None:
+         k[0].copy_(initial_f0)
+     all_weights = weights.split((1, 2, 3, 4, 5, 6) * len(flags))
+     for attempt, accepted in enumerate(flags):
+@@ -176,12 +193,22 @@
+             stage = 6*attempt + i
+             yi = ode._weighted(k[:i+1], all_weights[stage], current,
+                                stage_major=True, fused=config.stage_sum_fused)
+-            _operator_rhs(eta2[stage+fresh], eta4[stage+fresh], yi, no, k[i+1], shapes, config.operator_out)
++            if workspace is not None and i == 5:
++                # yi has consumed all six stage rows. An accepted step replaces
++                # its FSAL in row 0; a rejected step must preserve that row.
++                destination = k[0] if accepted else k[1]
++            else:
++                destination = k[i+1]
++            _operator_rhs(eta2[stage+fresh], eta4[stage+fresh], yi, no, destination, shapes, config.operator_out)
+         if accepted:
+             current = yi
+-            if attempt+1 < len(flags):
++            if workspace is None and attempt+1 < len(flags):
+                 k[0].copy_(k[-1])
+     # Rejection retains the previous accepted state and derivative in row 0.
+     # Clone a single row so continuing forward never retains the 7-row slab.
+-    f1 = (k[-1] if flags[-1] else k[0]).clone() if forward else None
++    if workspace is None:
++        f1 = (k[-1] if flags[-1] else k[0]).clone() if forward else None
++    else:
++        workspace.endpoint = current
++        f1 = k[0]
+     return ode._TupleRHSOut._flat_views(current, shapes), stages, f1

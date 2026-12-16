@@ -1,0 +1,1398 @@
+--- a/flow_imb_optimized/__init__.py
++++ b/flow_imb_optimized/__init__.py
+@@ -5,6 +5,7 @@
+ from importlib import import_module
+ from .optimization import OptimizationOptions
+ from .memory_pipeline_scheduling import plan_static_operator_counts, select_static_schedule
++from .eta_planner import EtaPlan, eta_candidates, plan_eta_operator_counts, plan_eta_schedule
+ from .trajectory_sampling import (
+     OnlineSamplingController, SamplingHardwareProfile, SamplingPlan,
+     dense_hamiltonian_bytes, plan_ppt_checkpoint_schedule, plan_trajectory_sampling,
+@@ -14,6 +15,7 @@
+ __all__ = ['OptimizationOptions', 'flow_imb_memory_pipeline',
+            'solve_endpoint', 'solve_interval', 'hamiltonian_norm',
+            'plan_static_operator_counts', 'select_static_schedule',
++           'EtaPlan', 'eta_candidates', 'plan_eta_operator_counts', 'plan_eta_schedule',
+            'OnlineSamplingController', 'SamplingHardwareProfile', 'SamplingPlan',
+            'dense_hamiltonian_bytes', 'plan_ppt_checkpoint_schedule',
+            'plan_trajectory_sampling', 'thin_checkpoint_indices']
+--- /dev/null
++++ b/flow_imb_optimized/_partition_dp.py
+@@ -0,0 +1,182 @@
++"""Exact static partitioning for two sequential, independently synchronized phases."""
++from collections.abc import Mapping
++from fractions import Fraction
++from math import isfinite
++from numbers import Integral, Rational, Real
++
++
++def _positive(value, name):
++    if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
++        raise ValueError(f'{name} must be a positive integer')
++    return int(value)
++
++
++def _seconds(value):
++    if isinstance(value, Real) and not isinstance(value, bool) and value >= 0:
++        # Convert fixed-width scalar types to Python scalars before adding times.
++        if isinstance(value, Integral):
++            return int(value)
++        if isinstance(value, Rational):
++            return value
++        if isfinite(value):
++            return float(value)
++    raise ValueError('Phase times must be finite nonnegative real numbers')
++
++
++def _total(f, r):
++    # A sum of two finite floats can overflow and spuriously tie distinct costs.
++    try:
++        value = f + r
++    except OverflowError:
++        return Fraction(f) + Fraction(r)
++    if isinstance(value, float) and not isfinite(value):
++        return Fraction(f) + Fraction(r)
++    return value
++
++
++def _sequence(values, name):
++    if isinstance(values, (Mapping, str, bytes, set, frozenset)):
++        raise ValueError(f'{name} must be an ordered sequence')
++    try:
++        return tuple(values)
++    except TypeError as exc:
++        raise ValueError(f'{name} must be an ordered sequence') from exc
++
++
++def _tables(n, costs):
++    rows = []
++    for table in costs:
++        if not isinstance(table, Mapping):
++            raise ValueError('Each rank needs a mapping from width to phase times')
++        row = {}
++        for width, pair in table.items():
++            width = _positive(width, 'Width')
++            times = _sequence(pair, 'Phase times')
++            if len(times) != 2:
++                raise ValueError('Each width needs a forward and a reverse time')
++            f, r = map(_seconds, times)
++            if width <= n - len(costs) + 1:
++                row[width] = (f, r)
++        rows.append(row)
++    return rows
++
++
++def _reaches(rows, mask, f_limit, r_limit):
++    # Bit j means the ranks already visited can be assigned exactly j items.
++    bits = 1
++    for row in rows:
++        following = 0
++        for f, r, width in row:
++            if f > f_limit:
++                break
++            if r <= r_limit:
++                following |= bits << width
++        bits = following & mask
++        if not bits:
++            return False
++    return bits.bit_length() == mask.bit_length()
++
++
++def _optimal_limits(n, tables):
++    rows = [sorted((f, r, width) for width, (f, r) in row.items()) for row in tables]
++    forward = sorted({f for row in rows for f, _, _ in row})
++    reverse = sorted({r for row in rows for _, r, _ in row})
++    mask = (1 << (n + 1)) - 1
++
++    # Feasibility is monotone in both limits, even with holes and irregular costs.
++    # Once a rectangle succeeds, any later one with the same R is no cheaper.
++    best = None
++    j = len(reverse) - 1
++    for f in forward:
++        while j >= 0 and _reaches(rows, mask, f, reverse[j]):
++            seconds = _total(f, reverse[j])
++            if best is None or seconds < best:
++                best = seconds
++            j -= 1
++        if j < 0:
++            break
++    if best is None:
++        raise ValueError('No feasible operator partition')
++
++    # Recover the largest rectangles at the winning sum. A rounded float sum
++    # may be unchanged over several thresholds, including non-frontier ones.
++    j = len(reverse) - 1
++    limits = {}
++    for f in forward:
++        while j >= 0 and _total(f, reverse[j]) > best:
++            j -= 1
++        if j < 0:
++            break
++        if _total(f, reverse[j]) == best:
++            limits[reverse[j]] = f
++    return ((f, r) for r, f in limits.items())
++
++
++def _closest(n, tables, reference, f_limit, r_limit):
++    choices = [[b for b, (f, r) in row.items() if f <= f_limit and r <= r_limit]
++               for row in tables]
++    if not all(choices):
++        return None
++    # Apply both limits first. Only then is L1 distance additive and one
++    # lexicographically best prefix per attainable total sufficient.
++    remaining = sum(map(min, choices))
++    capacity = sum(map(max, choices))
++    if not remaining <= n <= capacity:
++        return None
++    states = {0: (0, ())}
++    for widths, target in zip(choices, reference):
++        remaining -= min(widths)
++        capacity -= max(widths)
++        lower, upper = n - capacity, n - remaining
++        following = {}
++        for subtotal, (distance, prefix) in states.items():
++            for width in widths:
++                total = subtotal + width
++                if lower <= total <= upper:
++                    key = distance + abs(width - target), prefix + (width,)
++                    if total not in following or key < following[total]:
++                        following[total] = key
++        if not following:
++            return None
++        states = following
++    return states[n]
++
++
++def optimize_partition(n, costs, *, reference=None):
++    """Return (counts, max_forward_s, max_reverse_s) over measured widths.
++
++    Each rank's mapping holds width -> (forward_s, reverse_s). Counts must be
++    positive integers summing to n. Minimize max(F) + max(R), then L1 distance
++    to the reference, then the count tuple. The default splits the remainder
++    among lower ranks first. A missing exact cover raises ValueError.
++
++    For W measured widths, U and V distinct phase times, and K winning limit
++    pairs, the staircase needs at most U+V reachability tests. Each takes O(W)
++    shifts/ORs on O(n)-bit integers. Ties need O(K*n*W) candidate transitions
++    with O(g) tuple work for g ranks. Storage is O(W+n*g), excluding input.
++    """
++    n = _positive(n, 'n')
++    costs = _sequence(costs, 'costs')
++    if not 1 <= len(costs) <= n:
++        raise ValueError('Provide between 1 and n rank tables')
++    if reference is None:
++        base, extra = divmod(n, len(costs))
++        reference = tuple(base + (i < extra) for i in range(len(costs)))
++    else:
++        reference = tuple(_positive(b, 'Reference width') for b in _sequence(reference, 'reference'))
++        if len(reference) != len(costs) or sum(reference) != n:
++            raise ValueError('Reference must have one width per rank and sum to n')
++
++    tables = _tables(n, costs)
++    if not all(tables) or not sum(map(min, tables)) <= n <= sum(map(max, tables)):
++        raise ValueError('No feasible operator partition')
++    winner = None
++    for f, r in _optimal_limits(n, tables):
++        candidate = _closest(n, tables, reference, f, r)
++        if candidate is not None and (winner is None or candidate < winner):
++            winner = candidate
++            if winner[0] == 0:
++                break
++    counts = winner[1]
++    chosen = [row[b] for row, b in zip(tables, counts)]
++    return counts, max(f for f, _ in chosen), max(r for _, r in chosen)
+--- /dev/null
++++ b/flow_imb_optimized/_plan_cache.py
+@@ -0,0 +1,137 @@
++"""CPU-only cache of one static operator partition and its per-device peaks."""
++from __future__ import annotations
++
++import hashlib
++import json
++import os
++from pathlib import Path
++import re
++import tempfile
++
++
++def _digest(obj):
++    data = json.dumps(obj, sort_keys=True, separators=(',', ':'), allow_nan=False)
++    return hashlib.sha256(data.encode('utf-8')).hexdigest()
++
++
++def _check_json_keys(value):
++    # json.dumps silently converts numeric keys to strings, aliasing distinct inputs.
++    if isinstance(value, dict):
++        if not all(isinstance(k, str) for k in value):
++            raise ValueError('JSON object keys must be strings')
++        value = value.values()
++    elif not isinstance(value, (list, tuple)):
++        return
++    for item in value:
++        _check_json_keys(item)
++
++
++def plan_key(n, device_ids, settings, *, runtime, source) -> str:
++    """Fingerprint the full request in active GPU order.
++
++    Supply stable device identifiers, all solver/settings fields, runtime and
++    topology information, and a source hash or manifest. Dictionary key order
++    is immaterial. The shape prefix lets readers check partition dimensions.
++    """
++    if type(n) is not int or n <= 0:
++        raise ValueError('n must be a positive integer')
++    if (not isinstance(device_ids, (list, tuple)) or not 1 <= len(device_ids) <= n
++            or any(not isinstance(d, str) or not d or d.strip() != d for d in device_ids)
++            or len(set(device_ids)) != len(device_ids)):
++        raise ValueError('Provide 1 to n unique nonempty GPU identifiers in rank order')
++    for name, context in [('settings', settings), ('runtime', runtime), ('source', source)]:
++        if name == 'source' and isinstance(source, str) and source.strip():
++            continue
++        if not isinstance(context, dict) or not context:
++            raise ValueError(f'{name} must be a nonempty JSON object or, for source, a hash')
++    request = dict(n=n, device_ids=device_ids, settings=settings, runtime=runtime, source=source)
++    try:
++        _check_json_keys(request)
++        digest = _digest(request)
++    except (TypeError, RecursionError, ValueError) as exc:
++        raise ValueError('Cache inputs must be finite JSON with string object keys') from exc
++    return f'v1-{n}-{len(device_ids)}-{digest}'
++
++
++def _shape(key):
++    pattern = r'v1-([1-9][0-9]*)-([1-9][0-9]*)-[0-9a-f]{64}'
++    match = isinstance(key, str) and re.fullmatch(pattern, key)
++    if not match or int(match[2]) > int(match[1]):
++        raise ValueError('Expected a key returned by plan_key')
++    return int(match[1]), int(match[2])
++
++
++def _vector(values, size, name):
++    if (not isinstance(values, (tuple, list)) or len(values) != size
++            or any(type(x) is not int or x <= 0 for x in values)):
++        raise ValueError(f'{name} requires one positive integer per GPU')
++    return tuple(values)
++
++
++def _partition(n, size, counts, peaks):
++    counts = _vector(counts, size, 'counts')
++    if sum(counts) != n:
++        raise ValueError('Partition counts must sum to n')
++    return counts, _vector(peaks, size, 'peaks')
++
++
++def _path(path):
++    try:
++        path = os.fspath(path)
++    except TypeError as exc:
++        raise ValueError('Expected a cache file path') from exc
++    if not isinstance(path, str) or not path or '\x00' in path:
++        raise ValueError('Expected a nonempty cache file path')
++    return Path(path)
++
++
++def _unique_fields(pairs):
++    record = dict(pairs)
++    if len(record) != len(pairs):
++        raise ValueError('Duplicate cache field')
++    return record
++
++
++def load_plan(path, key, gpu_budgets) -> tuple[int, ...] | None:
++    """Return counts only for an intact matching plan within every byte budget.
++
++    Missing or damaged records and stale plans are cache misses. Caller errors
++    and other filesystem errors propagate so misconfiguration remains visible.
++    """
++    n, size = _shape(key)
++    budgets = _vector(gpu_budgets, size, 'gpu_budgets')
++    try:
++        raw = _path(path).read_bytes()
++    except FileNotFoundError:
++        return None
++    try:
++        record = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_fields)
++        if not isinstance(record, dict) or set(record) != {'key', 'counts', 'peaks', 'sha256'}:
++            return None
++        checksum = record.pop('sha256')
++        if record['key'] != key or checksum != _digest(record):
++            return None
++        counts, peaks = _partition(n, size, record['counts'], record['peaks'])
++    except (ValueError, RecursionError):
++        return None
++    return counts if all(peak <= cap for peak, cap in zip(peaks, budgets)) else None
++
++
++def save_plan(path, key, counts, peaks) -> None:
++    """Atomically replace one record. Peaks are worst-case bytes in rank order."""
++    n, size = _shape(key)
++    counts, peaks = _partition(n, size, counts, peaks)
++    record = dict(key=key, counts=counts, peaks=peaks)
++    record['sha256'] = _digest(record)
++    path = _path(path)
++    path.parent.mkdir(parents=True, exist_ok=True)
++    temp = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False)
++    try:
++        with temp:
++            json.dump(record, temp)
++            temp.flush()
++            os.fsync(temp.fileno())
++        os.replace(temp.name, path)
++    except BaseException:
++        Path(temp.name).unlink(missing_ok=True)
++        raise
+--- /dev/null
++++ b/flow_imb_optimized/eta_calibration.py
+@@ -0,0 +1,209 @@
++"""Short, synchronized production solves for the static eta planner.
++
++Importing this module needs neither PyTorch nor an initialized CUDA context.
++Run the returned probe serially on otherwise idle GPUs. Allocator peak counters
++and the CUDA cache belong to the process, so do not share them with another job.
++"""
++from copy import deepcopy
++import gc
++import hashlib
++import importlib.metadata
++import json
++from operator import index
++import os
++from pathlib import Path
++import platform
++import time
++
++from .memory_pipeline_scheduling import static_operator_counts
++
++
++def _positive(value, key):
++    try:
++        if not isinstance(value, bool) and index(value) > 0:
++            return index(value)
++    except TypeError:
++        pass
++    raise ValueError(f'{key} must be a positive integer')
++
++
++def _gpu_ids(settings):
++    raw = settings.get('gpu_ids', '0,1')
++    if isinstance(raw, str):
++        raw = tuple(int(x) for x in raw.split(','))
++    elif not isinstance(raw, (tuple, list)):
++        raw = (raw,)
++    if not raw or any(isinstance(i, bool) for i in raw):
++        raise ValueError('gpu_ids requires at least one integer device index')
++    ids = tuple(index(i) for i in raw)
++    if len(set(ids)) != len(ids) or min(ids) < 0:
++        raise ValueError('gpu_ids must be distinct nonnegative device indices')
++    return ids
++
++
++def _source_hash():
++    root = Path(__file__).resolve().parent
++    digest = hashlib.sha256()
++    for path in sorted(root.rglob('*.py')):
++        relative = path.relative_to(root)
++        if {'tests', 'validation', 'examples', 'docs'}.intersection(relative.parts):
++            continue
++        digest.update(relative.as_posix().encode('utf-8') + b'\0')
++        digest.update(hashlib.sha256(path.read_bytes()).digest())
++    return digest.hexdigest()
++
++
++def _version(name):
++    try:
++        return importlib.metadata.version(name)
++    except importlib.metadata.PackageNotFoundError:
++        return None
++
++
++def eta_runtime_key(settings):
++    """Return ordered hardware identities, JSON runtime metadata and a source digest."""
++    import torch
++    from .memory_pipeline_devices import detect_gpu_link_topology
++
++    ids = _gpu_ids(settings)
++    properties = [torch.cuda.get_device_properties(i) for i in ids]
++    uuids = [str(getattr(p, 'uuid', None) or '').strip() for p in properties]
++    if not all(uuids) or len(set(uuids)) != len(ids):
++        raise RuntimeError('Plan caching requires a distinct CUDA UUID for each selected GPU')
++    variables = {'CUDA_VISIBLE_DEVICES', 'CUDA_DEVICE_ORDER', 'CUDA_LAUNCH_BLOCKING',
++                 'CUDA_MODULE_LOADING', 'CUDA_HOME', 'CUBLAS_WORKSPACE_CONFIG',
++                 'NVIDIA_TF32_OVERRIDE', 'TORCH_ALLOW_TF32_CUBLAS_OVERRIDE',
++                 'PYTORCH_CUDA_ALLOC_CONF', 'PYTORCH_ALLOC_CONF', 'PYTORCH_NO_CUDA_MEMORY_CACHING',
++                 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'}
++    env = {k: v for k, v in os.environ.items()
++           if k.startswith(('QDS_', 'PYFLOW_', 'TRITON_')) or k in variables}
++    driver = Path('/proc/driver/nvidia/version')
++    runtime = dict(
++        python=platform.python_version(), torch=str(torch.__version__), cuda=torch.version.cuda,
++        driver=driver.read_text().splitlines()[0] if driver.is_file() else None,
++        torchdiffeq=_version('torchdiffeq'), triton=_version('triton'), numpy=_version('numpy'),
++        devices=[dict(name=p.name, major=p.major, minor=p.minor, total_memory=p.total_memory)
++                 for p in properties],
++        topology=detect_gpu_link_topology(ids), environment=env,
++        allow_tf32=bool(torch.backends.cuda.matmul.allow_tf32),
++        cudnn_allow_tf32=bool(torch.backends.cudnn.allow_tf32),
++        float32_matmul_precision=torch.get_float32_matmul_precision(),
++        autocast=bool(torch.is_autocast_enabled()), default_dtype=str(torch.get_default_dtype()),
++        deterministic=torch.are_deterministic_algorithms_enabled(), threads=torch.get_num_threads())
++    return uuids, runtime, _source_hash()
++
++
++def _work_key(result, counts):
++    """Keep the actual grid and work per site, excluding rank and layout metadata."""
++    import numpy as np
++
++    if (result.get('ode_error_control_retry') or result['forward_executor'] != 'eta'
++            or not result['reverse_eta_broadcast'] or tuple(result['forward_batch_sizes']) != counts
++            or tuple(result['reverse_batch_sizes']) != counts):
++        raise RuntimeError('Calibration did not execute the requested static eta layout')
++    grid = np.asarray(result['dl_list'], dtype='<f8')
++    if result['steps_evolved'] < 1 or grid.shape != (result['steps_evolved'] + 1,):
++        raise RuntimeError('Calibration requires a nonempty integrated grid')
++    for field in ('dl_list', 'H0_diag', 'Hint', 'LIOM Interactions', 'Density', 'Imbalance'):
++        if not np.isfinite(result[field]).all():
++            raise ValueError(f'Nonfinite {field} in eta calibration')
++    work = dict(grid=hashlib.sha256(grid.tobytes()).hexdigest(), steps=int(result['steps_evolved']),
++                converged=bool(result['converged']), reason=result['flow_termination_reason'],
++                recompute=int(result['nfe']['recompute_h']))
++    for stage in ('forward', 'reverse'):
++        metrics = result[stage + '_eta_metrics']
++        per_rank = metrics['o_rhs_nfe_by_rank']
++        if len(per_rank) != len(counts) or len(set(per_rank)) != 1 or per_rank[0] <= 0:
++            raise RuntimeError(f'Inconsistent {stage} operator evaluations across eta shards')
++        work[stage] = {k: int(metrics[k]) for k in
++                       ('intervals', 'h_rhs_nfe', 'accepted_trials', 'rejected_trials')}
++        work[stage]['o_nfe_per_site'] = int(per_rank[0])
++    return hashlib.sha256(json.dumps(work, sort_keys=True, allow_nan=False).encode()).hexdigest()
++
++
++def make_eta_probe(n, model, settings, *, intervals=None):
++    """Build a callable measuring the original grid prefix for each partition.
++
++    The first solve of each layout warms up at most four intervals outside
++    wall_s. A caller accounting for planning cost should time the whole search.
++    """
++    n = _positive(n, 'n')
++    ids = _gpu_ids(settings)
++    if len(ids) > n:
++        raise ValueError('Each selected GPU must have at least one site')
++    if (settings.get('forward_executor') != 'eta' or settings.get('reverse_eta_broadcast') is not True
++            or settings.get('h_recompute_policy', 'current') != 'current'
++            or settings.get('ode_error_control', 'hamiltonian') != 'hamiltonian'):
++        raise ValueError('Calibration requires bidirectional eta, current H owner and H-only control')
++    for key in ('save_forward_to', 'resume_forward_from', 'operator_audit_dir', 'progress_callback',
++                '_snapshot_resume_report', 'forward_checkpoint_end_step'):
++        if settings.get(key) is not None:
++            raise ValueError(f'{key} is not supported in an eta calibration solve')
++    if settings.get('forward_only') or settings.get('adaptive_scheduling'):
++        raise ValueError('Calibration requires a complete static forward and reverse solve')
++    stride = _positive(settings.get('ckpt_step'), 'ckpt_step')
++    length = 2 * stride + 1 if intervals is None else _positive(intervals, 'intervals')
++    points = (len(settings['dl_list']) if settings.get('dl_list') is not None
++              else _positive(settings.get('flow_grid_size', 10000), 'flow_grid_size'))
++    if settings.get('qmax') is not None:
++        points = min(points, _positive(settings['qmax'], 'qmax'))
++    if points < 2:
++        raise ValueError('Calibration needs at least two grid points')
++    options = deepcopy(dict(settings))
++    options.update(gpu_ids=ids, qmax=min(points, length + 1), retry_joint_on_failure=False)
++    warmed = set()
++
++    def clear_allocations():
++        import torch
++        gc.collect()
++        for device in ids:
++            with torch.cuda.device(device):
++                torch.cuda.empty_cache()
++
++    def measure(counts):
++        import torch
++        from .pipeline import flow_imb_memory_pipeline
++
++        params = dict(options, operator_counts=counts)
++        if counts not in warmed:
++            # The solver sizes its reverse buffers from mem_get_info at entry.
++            # A prior candidate's cached blocks otherwise bias this preflight.
++            clear_allocations()
++            warm = dict(params, qmax=min(5, params['qmax']), ckpt_step=min(2, stride))
++            flow_imb_memory_pipeline(n, model, **warm)
++        gc.collect()
++        for device in ids:
++            torch.cuda.synchronize(device)
++            with torch.cuda.device(device):
++                torch.cuda.empty_cache()
++                torch.cuda.reset_peak_memory_stats(device)
++        warmed.add(counts)
++        start = time.perf_counter()
++        result = flow_imb_memory_pipeline(n, model, **params)
++        for device in ids:
++            torch.cuda.synchronize(device)
++        wall = time.perf_counter() - start
++        peaks = tuple(int(torch.cuda.max_memory_reserved(device)) for device in ids)
++        return dict(wall_s=wall, forward_s=result['timing']['forward_joint_s'],
++                    reverse_s=result['timing']['backward_pipeline_s'], peak_bytes=peaks,
++                    work_key=_work_key(result, counts))
++
++    def probe(counts):
++        """Return None only on a genuine CUDA allocation failure."""
++        import torch
++
++        counts = static_operator_counts(n, len(ids), counts)
++        try:
++            sample = measure(counts)
++        except RuntimeError as error:
++            # A reverse worker may wrap the original CUDA exception.
++            if not any(isinstance(e, torch.cuda.OutOfMemoryError)
++                       for e in (error, error.__cause__)):
++                raise
++            sample = None
++        # Drop traceback and solve-owned tensors before freeing cached blocks.
++        # This also leaves a clean mem_get_info reading for the real solve.
++        clear_allocations()
++        return sample
++
++    return probe
+--- /dev/null
++++ b/flow_imb_optimized/eta_planner.py
+@@ -0,0 +1,272 @@
++"""Static, pre-solve planning for fixed-shard forward and reverse eta replay.
++
++The cold path is opt-in. Neither importing this module nor solving a partition
++from existing timings initializes CUDA. All vectors use active GPU order.
++"""
++
++from dataclasses import dataclass
++from math import ceil, isfinite
++from statistics import median
++from time import perf_counter
++
++from ._partition_dp import optimize_partition
++from ._plan_cache import load_plan, plan_key, save_plan
++from .memory_pipeline_scheduling import _integer, static_operator_counts
++
++
++@dataclass(frozen=True)
++class EtaTrial:
++    counts: tuple
++    wall_s: tuple
++    forward_s: float
++    reverse_s: float
++    peaks: tuple
++
++    @property
++    def median_s(self):
++        return median(self.wall_s)
++
++
++@dataclass(frozen=True)
++class EtaPlan:
++    operator_counts: tuple
++    origin: str
++    trials: tuple = ()
++    excluded: tuple = ()
++    calibration_s: float = 0.0
++    cache_key: str = ""
++
++    def break_even_runs(self, full_intervals, probe_intervals):
++        """Linear estimate vs the measured equal split. Includes cold calibration."""
++        full = _integer(full_intervals, 1, "full_intervals")
++        short = _integer(probe_intervals, 1, "probe_intervals")
++        times = {x.counts: x.median_s for x in self.trials}
++        base = static_operator_counts(sum(self.operator_counts), len(self.operator_counts))
++        if base not in times or self.operator_counts not in times:
++            return None
++        saved = times[base] - times[self.operator_counts]
++        return ceil(self.calibration_s * short / (saved * full)) if saved > 0 else None
++
++
++def _budgets(n, budgets):
++    n = _integer(n, 1, "n")
++    caps = tuple(_integer(v, 1, "per-device budget") for v in budgets)
++    if not 1 <= len(caps) <= n:
++        raise ValueError("Require one byte budget per active GPU and at least one site per GPU")
++    return caps
++
++
++def _costs(tables, caps):
++    """Reject unsupported shapes and peaks above each individual card's budget."""
++    if len(tables) != len(caps):
++        raise ValueError("Need one cost table per active GPU")
++    costs = []
++    for table, cap in zip(tables, caps):
++        row = {}
++        for width, (f, r, peak) in table.items():
++            width = _integer(width, 1, "width")
++            if _integer(peak, 1, "peak bytes") <= cap:
++                row[width] = (f, r)
++        costs.append(row)
++    return costs
++
++
++def plan_eta_operator_counts(n, rank_costs, *, gpu_memory_budget_bytes, reference_counts=None):
++    """Exact minimum of max(forward) + max(reverse) on measured, feasible widths.
++
++    rank_costs[i][width] = (forward_s, reverse_s, peak_reserved_bytes). The
++    times refer to equal work across ranks and include the rank's effective
++    producer load. Do not add overlapped H times to the measured times again.
++    Returns (counts, forward_bottleneck_s, reverse_bottleneck_s).
++    """
++    caps = _budgets(n, gpu_memory_budget_bytes)
++    return optimize_partition(n, _costs(rank_costs, caps), reference=reference_counts)
++
++
++def eta_candidates(n, *, gpu_memory_budget_bytes, rank_costs=None, max_candidates=4):
++    """Seed with calibrated DP and balanced layouts, then probe nearby transfers.
++
++    The fixed inverse H producer is rank 0. For a homogeneous pool, give its
++    spare work to the least loaded peers without increasing their maximum width.
++    For an exactly divisible problem include one wider peer as an alternative.
++    """
++    caps = _budgets(n, gpu_memory_budget_bytes)
++    limit = _integer(max_candidates, 1, "max_candidates")
++    g = len(caps)
++    base = static_operator_counts(n, g)
++    costs = _costs(rank_costs, caps) if rank_costs is not None else None
++    choices = []
++
++    def add(b):
++        b = tuple(b)
++        if len(choices) >= limit or b in choices:
++            return
++        if _entries_valid(b, costs):
++            choices.append(b)
++
++    if costs is not None:
++        add(optimize_partition(n, costs, reference=base)[0])
++    add(base)
++    if g > 1:
++        current = list(base)
++        cap = max(base) + int(n % g == 0)
++        while current[0] > 1:
++            dest = min(range(1, g), key=lambda i: (current[i], -i))
++            if current[dest] >= cap:
++                break
++            current[0] -= 1
++            current[dest] += 1
++            add(current)
++    # If the probe budget is small, retain both ends of the producer sweep.
++    # This also handles non-monotone tables missing intermediate widths.
++    if g > 1 and limit > 1 and _entries_valid(current, costs) and tuple(current) not in choices:
++        if len(choices) == limit and (costs is None or limit > 2):
++            choices[-1] = tuple(current)
++    if costs is not None and len(choices) < limit:
++        # Rank one-row neighbors by the same two-phase objective.
++        center = choices[0]
++        neighbors = []
++        for src in range(g):
++            for dst in range(g):
++                if src == dst or center[src] == 1:
++                    continue
++                b = list(center)
++                b[src] -= 1
++                b[dst] += 1
++                if _entries_valid(b, costs):
++                    score = sum(max(row[w][phase] for row, w in zip(costs, b)) for phase in (0, 1))
++                    neighbors.append((score, tuple(b)))
++        for _, b in sorted(neighbors):
++            add(b)
++    return tuple(choices)
++
++
++def _entries_valid(counts, costs):
++    return costs is None or all(w in row for w, row in zip(counts, costs))
++
++
++def _evaluate(n, candidates, caps, probe, repeats, min_gain, key):
++    start = perf_counter()
++    rows = {b: [] for b in candidates}
++    excluded = []
++    work = None
++    for pass_id in range(repeats):
++        for counts in candidates if pass_id % 2 == 0 else reversed(candidates):
++            if counts not in rows:
++                continue
++            sample = probe(counts)
++            if sample is None:
++                excluded.append((counts, "oom"))
++                del rows[counts]
++                continue
++            peaks = tuple(_integer(p, 1, "peak bytes") for p in sample["peak_bytes"])
++            if len(peaks) != len(caps):
++                raise ValueError("One peak required per GPU")
++            if any(p > cap for p, cap in zip(peaks, caps)):
++                excluded.append((counts, "memory"))
++                del rows[counts]
++                continue
++            token = sample["work_key"]
++            if not token or (work is not None and work != token):
++                raise ValueError("Probes used different numerical work")
++            work = token
++            times = tuple(float(sample[k]) for k in ("wall_s", "forward_s", "reverse_s"))
++            if not all(isfinite(v) and v > 0 for v in times):
++                raise ValueError("Invalid probe timing")
++            rows[counts].append((*times, peaks))
++    if not rows:
++        raise ValueError("No measured eta layout fits the GPU budgets")
++    trials = []
++    for counts, samples in rows.items():
++        wall, f, r, peaks = zip(*samples)
++        trials.append(EtaTrial(counts, wall, median(f), median(r), tuple(map(max, zip(*peaks)))))
++    trials.sort(key=lambda t: (t.median_s, max(p / c for p, c in zip(t.peaks, caps)), t.counts))
++    best = trials[0]
++    base = static_operator_counts(n, len(caps))
++    for trial in trials:
++        if trial.counts == base and best.median_s >= (1 - min_gain) * trial.median_s:
++            best = trial
++            break
++    return EtaPlan(best.counts, "measured", tuple(trials), tuple(excluded), perf_counter() - start, key)
++
++
++def plan_eta_schedule(
++    n,
++    model,
++    settings,
++    *,
++    gpu_memory_budget_bytes,
++    rank_costs=None,
++    cache_path=None,
++    intervals=None,
++    repeats=2,
++    max_candidates=4,
++    min_gain=0.01,
++    probe=None,
++    runtime_key=None,
++):
++    """Plan before solving. Pass plan.operator_counts to flow_imb_memory_pipeline.
++
++    Explicit operator_counts win. A compatible cache hit runs no probes.
++    Otherwise measure complete bidirectional intervals, alternating order.
++    A custom probe(counts) must return wall_s, forward_s, reverse_s, peak_bytes
++    and a common work_key. Returning None signals CUDA OOM.
++    Supply runtime_key=(ordered device IDs, runtime dict, source hash) for a
++    custom probe with caching. Set max_candidates=0 for a model-only decision.
++    """
++    caps = _budgets(n, gpu_memory_budget_bytes)
++    g = len(caps)
++    from .eta_calibration import _gpu_ids
++
++    if (settings.get("gpu_ids") is not None or probe is None and max_candidates) and len(
++        _gpu_ids(settings)
++    ) != g:
++        raise ValueError("GPU ids must be distinct and match the budgets")
++    if settings.get("operator_counts") is not None:
++        return EtaPlan(static_operator_counts(n, g, settings["operator_counts"]), "manual")
++    repeats = _integer(repeats, 1, "repeats")
++    limit = _integer(max_candidates, 0, "max_candidates")
++    if isinstance(min_gain, bool) or not 0 <= min_gain < 1:
++        raise ValueError("min_gain must be in [0,1)")
++    if intervals is not None:
++        intervals = _integer(intervals, 1, "intervals")
++    candidates = eta_candidates(
++        n, gpu_memory_budget_bytes=caps, rank_costs=rank_costs, max_candidates=max(1, limit)
++    )
++    if g == 1:
++        return EtaPlan(candidates[0], "single")
++    key = ""
++    if limit == 0:
++        return EtaPlan(candidates[0], "model" if rank_costs is not None else "balanced")
++    if cache_path is not None:
++        if runtime_key is None:
++            if probe is not None:
++                raise ValueError("Custom probes require a runtime_key for cache reuse")
++            from .eta_calibration import eta_runtime_key
++
++            runtime_key = eta_runtime_key(settings)
++        devices, runtime, source = runtime_key
++        if len(devices) != g:
++            raise ValueError("Device identities must match GPU budgets")
++        context = dict(
++            settings=settings,
++            model=model,
++            intervals=intervals,
++            min_gain=min_gain,
++            candidates=candidates,
++            repeats=repeats,
++            budgets=caps,
++        )
++        key = plan_key(n, devices, context, runtime=runtime, source=source)
++        cached = load_plan(cache_path, key, caps)
++        if cached in candidates:
++            return EtaPlan(cached, "cache", cache_key=key)
++    if probe is None:
++        from .eta_calibration import make_eta_probe
++
++        probe = make_eta_probe(n, model, settings, intervals=intervals)
++    plan = _evaluate(n, candidates, caps, probe, repeats, min_gain, key)
++    if cache_path is not None:
++        winner = next(x for x in plan.trials if x.counts == plan.operator_counts)
++        save_plan(cache_path, key, winner.counts, winner.peaks)
++    return plan
+--- /dev/null
++++ b/flow_imb_optimized/tests/test_eta_calibration.py
+@@ -0,0 +1,184 @@
++"""Exercise the production probe contract without launching CUDA jobs."""
++from copy import deepcopy
++import json
++import os
++from types import SimpleNamespace
++import unittest
++from unittest.mock import MagicMock, call, patch
++
++import torch
++
++from flow_imb_optimized import eta_calibration as calibration
++
++
++def _result(counts):
++    out = dict(forward_executor='eta', reverse_eta_broadcast=True, forward_batch_sizes=list(counts),
++               reverse_batch_sizes=list(counts), steps_evolved=2, dl_list=[0., .1, .2],
++               converged=False, flow_termination_reason='flow_lmax_insufficient',
++               nfe={'recompute_h': 8}, timing=dict(forward_joint_s=.2, backward_pipeline_s=.4,
++                                                  backward_joint_s=2.))
++    for field in ('H0_diag', 'Hint', 'LIOM Interactions', 'Density', 'Imbalance'):
++        out[field] = [1.]
++    for stage, nfe in [('forward', 13), ('reverse', 12)]:
++        out[stage + '_eta_metrics'] = dict(intervals=2, h_rhs_nfe=14, accepted_trials=2,
++                                            rejected_trials=0, o_rhs_nfe_by_rank=[nfe] * len(counts))
++    return out
++
++
++class EtaCalibrationTests(unittest.TestCase):
++    def setUp(self):
++        self.settings = dict(gpu_ids='3,1', ckpt_step=40, forward_executor='eta',
++                             reverse_eta_broadcast=True, operator_counts=[12, 13])
++        self.model = dict(dim=2, dis_type='linear', seed=42)
++
++    def test_bounded_warmup_ordered_peaks_and_timing(self):
++        settings, model = deepcopy(self.settings), deepcopy(self.model)
++        gpu = MagicMock()
++        gpu.max_memory_reserved.side_effect = lambda i: (i + 1) * 1000
++        probe = calibration.make_eta_probe(25, self.model, self.settings)
++        with patch('flow_imb_optimized.pipeline.flow_imb_memory_pipeline') as solve, \
++                patch.object(torch, 'cuda', gpu), patch.object(calibration.gc, 'collect'), \
++                patch.object(calibration.time, 'perf_counter', side_effect=[1., 1.7] * 3):
++            solve.side_effect = lambda n, model, **kw: _result(kw['operator_counts'])
++            samples = [probe(counts) for counts in [(11, 14), (10, 15), (11, 14)]]
++        self.assertEqual([(c.kwargs['qmax'], c.kwargs['ckpt_step']) for c in solve.call_args_list],
++                         [(5, 2), (82, 40), (5, 2), (82, 40), (82, 40)])
++        self.assertTrue(all(c.kwargs['gpu_ids'] == (3, 1) and not c.kwargs['retry_joint_on_failure']
++                            for c in solve.call_args_list))
++        self.assertEqual(gpu.reset_peak_memory_stats.call_args_list, [call(3), call(1)] * 3)
++        self.assertEqual(gpu.synchronize.call_args_list, [call(3), call(1)] * 6)
++        self.assertEqual(gpu.empty_cache.call_count, 16)
++        self.assertEqual(len({s['work_key'] for s in samples}), 1)
++        for sample in samples:
++            self.assertEqual(sample['peak_bytes'], (4000, 2000))
++            self.assertAlmostEqual(sample['wall_s'], .7)
++            self.assertEqual((sample['forward_s'], sample['reverse_s']), (.2, .4))
++        self.assertEqual(self.settings, settings)
++        self.assertEqual(self.model, model)
++
++    def test_no_reserved_blocks_bias_the_next_startup_check(self):
++        gpu = MagicMock()
++        gpu.max_memory_reserved.return_value = 1024
++        cached = {3, 1}
++        active = []
++
++        def context(device):
++            ctx = MagicMock()
++            ctx.__enter__.side_effect = lambda: active.append(device)
++            ctx.__exit__.side_effect = lambda *args: (active.pop(), False)[1]
++            return ctx
++
++        def solve(n, model, **kwargs):
++            self.assertEqual(cached, set(), 'cached blocks reduce startup mem_get_info')
++            cached.update((3, 1))
++            return _result(kwargs['operator_counts'])
++
++        gpu.device.side_effect = context
++        gpu.empty_cache.side_effect = lambda: cached.discard(active[-1])
++        with patch('flow_imb_optimized.pipeline.flow_imb_memory_pipeline', side_effect=solve), \
++                patch.object(torch, 'cuda', gpu), patch.object(calibration.gc, 'collect'):
++            probe = calibration.make_eta_probe(25, self.model, self.settings)
++            for counts in ((11, 14), (10, 15), (11, 14)):
++                probe(counts)
++                self.assertFalse(cached)
++
++    def test_wrapped_cuda_oom_but_not_other_worker_errors(self):
++        gpu = MagicMock(OutOfMemoryError=torch.cuda.OutOfMemoryError)
++        with patch.object(torch, 'cuda', gpu), patch.object(calibration.gc, 'collect'):
++            for cause in (torch.cuda.OutOfMemoryError('CUDA allocator'), ValueError('invalid')):
++                exc = RuntimeError('worker failed')
++                exc.__cause__ = cause
++                with patch('flow_imb_optimized.pipeline.flow_imb_memory_pipeline', side_effect=exc):
++                    probe = calibration.make_eta_probe(25, self.model, self.settings)
++                    if isinstance(cause, ValueError):
++                        with self.assertRaisesRegex(RuntimeError, 'worker failed'):
++                            probe((11, 14))
++                    else:
++                        self.assertIsNone(probe((11, 14)))
++
++    def test_preserve_grid_and_respect_existing_limit(self):
++        settings = dict(self.settings, dl_list=[0., .01, .04, .1, .13], qmax=3)
++        for limit, expected in ((10, 3), (1, 2)):
++            probe = calibration.make_eta_probe(25, self.model, settings, intervals=limit)
++            with patch('flow_imb_optimized.pipeline.flow_imb_memory_pipeline',
++                       return_value=_result((13, 12))) as solve, \
++                    patch.object(torch, 'cuda', MagicMock()), patch.object(calibration.gc, 'collect'):
++                probe((13, 12))
++            for invocation in solve.call_args_list:
++                self.assertEqual(invocation.kwargs['dl_list'], settings['dl_list'])
++                self.assertEqual(invocation.kwargs['qmax'], expected)
++
++    def test_only_cuda_oom_is_recoverable(self):
++        gpu = MagicMock(OutOfMemoryError=torch.cuda.OutOfMemoryError)
++        for failure in (torch.cuda.OutOfMemoryError('allocation failed'),
++                        RuntimeError('CUDA out of memory'), MemoryError(), ValueError('bad model')):
++            with self.subTest(failure=type(failure)), \
++                    patch('flow_imb_optimized.pipeline.flow_imb_memory_pipeline', side_effect=failure), \
++                    patch.object(torch, 'cuda', gpu), patch.object(calibration.gc, 'collect') as collect:
++                probe = calibration.make_eta_probe(25, self.model, self.settings)
++                if isinstance(failure, gpu.OutOfMemoryError):
++                    self.assertIsNone(probe((11, 14)))
++                    self.assertEqual(collect.call_count, 2)
++                    self.assertEqual(gpu.empty_cache.call_count, 4)
++                else:
++                    with self.assertRaises(type(failure)):
++                        probe((11, 14))
++                    collect.assert_called_once()
++
++    def test_invalid_and_side_effecting_requests_are_rejected_before_warmup(self):
++        for key, value in [('save_forward_to', 'x'), ('resume_forward_from', 'x'),
++                           ('operator_audit_dir', 'x'), ('progress_callback', lambda _: None),
++                           ('forward_only', True), ('forward_checkpoint_end_step', 5),
++                           ('h_recompute_policy', 'rotate_low'), ('forward_executor', 'thread'),
++                           ('reverse_eta_broadcast', False), ('ode_error_control', 'joint'),
++                           ('gpu_ids', '1,1'), ('gpu_ids', [-1]), ('ckpt_step', 0), ('qmax', 1)]:
++            with self.subTest(key=key), self.assertRaises(ValueError):
++                calibration.make_eta_probe(25, self.model, dict(self.settings, **{key: value}))
++        probe = calibration.make_eta_probe(25, self.model, self.settings)
++        for counts in ((0, 25), (11, 11), (25,)):
++            with self.assertRaises(ValueError):
++                probe(counts)
++
++    def test_work_key_tracks_work_per_site_and_rejects_bad_results(self):
++        counts = (12, 13)
++        original = _result(counts)
++        key = calibration._work_key(original, counts)
++        self.assertEqual(key, calibration._work_key(_result((25,)), (25,)))
++        changes = [('nfe', 'recompute_h', 9), ('forward_eta_metrics', 'h_rhs_nfe', 20),
++                   ('reverse_eta_metrics', 'o_rhs_nfe_by_rank', [18, 18]),
++                   ('reverse_eta_metrics', 'rejected_trials', 1),
++                   (None, 'converged', True), (None, 'dl_list', [0., .15, .2])]
++        for section, field, value in changes:
++            other = deepcopy(original)
++            (other if section is None else other[section])[field] = value
++            self.assertNotEqual(key, calibration._work_key(other, counts))
++        with self.assertRaises(RuntimeError):
++            calibration._work_key(original, (13, 12))
++        with self.assertRaises(RuntimeError):
++            calibration._work_key(dict(original, ode_error_control_retry='joint'), counts)
++        with self.assertRaises(ValueError):
++            calibration._work_key(dict(original, Imbalance=float('nan')), counts)
++        original['reverse_eta_metrics']['o_rhs_nfe_by_rank'] = [12, 18]
++        with self.assertRaises(RuntimeError):
++            calibration._work_key(original, counts)
++
++    def test_runtime_identity_tracks_uuid_order_and_hot_environment(self):
++        def properties(i):
++            return SimpleNamespace(uuid=f'uuid-{i}', name='test', major=8, minor=0, total_memory=4096)
++
++        with patch('torch.cuda.get_device_properties', side_effect=properties) as gpu, \
++                patch('flow_imb_optimized.memory_pipeline_devices.detect_gpu_link_topology',
++                      return_value={'pairs': []}), patch.dict(os.environ, QDS_ETA_PACK_O='0'):
++            ids, runtime, source = calibration.eta_runtime_key(self.settings)
++            self.assertEqual(ids, ['uuid-3', 'uuid-1'])
++            json.dumps(runtime, allow_nan=False)
++            self.assertRegex(source, '^[a-f0-9]{64}$')
++            os.environ['QDS_ETA_PACK_O'] = '1'
++            _, changed, same = calibration.eta_runtime_key(self.settings)
++            self.assertNotEqual(changed, runtime)
++            self.assertEqual(same, source)
++            self.assertEqual(calibration.eta_runtime_key({'gpu_ids': [1, 3]})[0], ids[::-1])
++            self.assertEqual(calibration.eta_runtime_key({'gpu_ids': 1})[0], ['uuid-1'])
++            gpu.side_effect = lambda _: properties(0)
++            with self.assertRaises(RuntimeError):
++                calibration.eta_runtime_key(self.settings)
+--- /dev/null
++++ b/flow_imb_optimized/tests/test_eta_planner.py
+@@ -0,0 +1,134 @@
++import math
++from pathlib import Path
++import tempfile
++import unittest
++
++from flow_imb_optimized import eta_candidates, plan_eta_operator_counts, plan_eta_schedule
++
++
++class EtaPlanTests(unittest.TestCase):
++    caps = (40,) * 4
++    settings = dict(gpu_ids=[0, 1, 2, 3])
++    runtime = (["A", "B", "C", "D"], {"tf32": False}, "revision-1")
++
++    @staticmethod
++    def sample(value, peak=30, key="same"):
++        return dict(
++            wall_s=value,
++            forward_s=value / 3,
++            reverse_s=2 * value / 3,
++            work_key=key,
++            peak_bytes=[peak] * 4,
++        )
++
++    def plan(self, probe, **options):
++        return plan_eta_schedule(
++            49, {}, self.settings, probe=probe, gpu_memory_budget_bytes=self.caps, **options
++        )
++
++    def test_even_and_enumerated_choices(self):
++        choices = eta_candidates(49, gpu_memory_budget_bytes=self.caps)
++        self.assertEqual(
++            choices, ((13, 12, 12, 12), (12, 12, 12, 13), (11, 12, 13, 13), (10, 13, 13, 13))
++        )
++        self.assertEqual(
++            eta_candidates(49, gpu_memory_budget_bytes=self.caps, max_candidates=2),
++            (choices[0], choices[-1]),
++        )
++        for n in (36, 49, 64, 100):
++            for g in (1, 2, 3, 4, 6, 8):
++                candidates = eta_candidates(n, gpu_memory_budget_bytes=[1] * g)
++                self.assertTrue(1 <= len(candidates) <= 4)
++                self.assertEqual(len(candidates), len(set(candidates)))
++                for b in candidates:
++                    self.assertEqual((sum(b), len(b)), (n, g))
++                    self.assertGreater(min(b), 0)
++
++    def test_choose_by_total_and_repeat_in_reverse(self):
++        calls = []
++
++        def probe(b):
++            calls.append(b)
++            return self.sample({13: 14, 12: 13, 11: 12, 10: 10}[b[0]])
++
++        plan = self.plan(probe)
++        self.assertEqual(calls[:4], calls[7:3:-1])
++        self.assertEqual(plan.operator_counts, (10, 13, 13, 13))
++        self.assertEqual(plan.trials[0].median_s, 10)
++        self.assertEqual(plan.origin, "measured")
++        self.assertIn(plan.break_even_runs(6352, 81), (0, 1))
++
++    def test_skip_unavailable_or_over_budget_and_reject_mixed_work(self):
++        def probe(b):
++            if b[0] == 10:
++                return None
++            return self.sample(b[0], 41 if b[0] == 11 else 40)
++
++        p = self.plan(probe)
++        self.assertEqual(p.operator_counts, (12, 12, 12, 13))
++        self.assertEqual(len(p.excluded), 2)
++        with self.assertRaisesRegex(ValueError, "No measured"):
++            self.plan(lambda b: None)
++        with self.assertRaisesRegex(ValueError, "numerical work"):
++            self.plan(lambda b: self.sample(10, key=str(b)))
++        with self.assertRaises(MemoryError):
++            self.plan(lambda b: (_ for _ in ()).throw(MemoryError()))
++        for value in (0, math.inf, math.nan):
++            with self.assertRaises(ValueError):
++                self.plan(lambda b: self.sample(value))
++
++    def test_explicit_and_single_never_invoke_probes(self):
++        fail = lambda b: self.fail("unexpected probe")
++        manual = (9, 12, 13, 15)
++        p = plan_eta_schedule(
++            49,
++            {},
++            dict(self.settings, operator_counts=manual),
++            probe=fail,
++            gpu_memory_budget_bytes=self.caps,
++        )
++        self.assertEqual(p.operator_counts, manual)
++        q = plan_eta_schedule(49, {}, dict(gpu_ids=0), probe=fail, gpu_memory_budget_bytes=[40])
++        self.assertEqual(q.origin, "single")
++        self.assertEqual(self.plan(fail, max_candidates=0).origin, "balanced")
++        self.assertEqual(
++            self.plan(lambda b: self.sample(9.99 if b[0] == 10 else 10)).operator_counts, (13, 12, 12, 12)
++        )
++
++    def test_heterogeneous_budgets_discrete_widths_and_two_phase_cost(self):
++        # (3,3) gives phase maxima (6,6), (4,2) gives (9,2).
++        # The third candidate would win by time alone but cannot fit rank 1.
++        tables = ({2: (1, 1, 4), 3: (6, 1, 6), 4: (9, 2, 8)}, {2: (1, 1, 4), 3: (1, 6, 6), 4: (1, 1, 8)})
++        budgets = (8, 6)
++        self.assertEqual(
++            plan_eta_operator_counts(6, tables, gpu_memory_budget_bytes=budgets), ((4, 2), 9, 2)
++        )
++        p = plan_eta_schedule(
++            6,
++            {},
++            dict(gpu_ids="0,1"),
++            rank_costs=tables,
++            max_candidates=0,
++            gpu_memory_budget_bytes=budgets,
++        )
++        self.assertEqual((p.operator_counts, p.origin), ((4, 2), "model"))
++        self.assertEqual(
++            set(eta_candidates(6, rank_costs=tables, gpu_memory_budget_bytes=budgets)), {(4, 2), (3, 3)}
++        )
++        with self.assertRaisesRegex(ValueError, "No feasible"):
++            plan_eta_operator_counts(6, tables, gpu_memory_budget_bytes=(4, 4))
++
++    def test_cached_choice_costs_no_extra_solve(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            file = Path(tmp) / "plans.json"
++
++            def run(probe, key=self.runtime):
++                return self.plan(probe, cache_path=file, runtime_key=key)
++
++            best = run(lambda b: self.sample(b[0]))
++            warm = run(lambda b: self.fail("cache missed"))
++            self.assertEqual(warm.origin, "cache")
++            self.assertEqual(warm.operator_counts, best.operator_counts)
++            ids, runtime, src = self.runtime
++            new = run(lambda b: self.sample(20 - b[0]), (ids[::-1], runtime, src))
++            self.assertEqual((new.origin, new.operator_counts), ("measured", (13, 12, 12, 12)))
+--- /dev/null
++++ b/flow_imb_optimized/tests/test_partition_dp.py
+@@ -0,0 +1,109 @@
++"""CPU-only regression tests for the exact two-phase partition optimizer."""
++from fractions import Fraction
++from itertools import product
++import math
++from random import Random
++import unittest
++
++from flow_imb_optimized._partition_dp import optimize_partition
++
++
++def _exhaustive(n, tables, reference):
++    if reference is None:
++        q, r = divmod(n, len(tables))
++        reference = (q + 1,) * r + (q,) * (len(tables) - r)
++    candidates = []
++    for widths in product(*tables):
++        if sum(widths) != n:
++            continue
++        f, r = map(max, zip(*(row[w] for row, w in zip(tables, widths))))
++        distance = sum(abs(w - target) for w, target in zip(widths, reference))
++        candidates.append((f + r, distance, widths, f, r))
++    return min(candidates)[2:] if candidates else None
++
++
++class PartitionTests(unittest.TestCase):
++    def test_larger_prefix_sum_can_win(self):
++        # Prefix (1, 2) costs 5 and (2, 1) costs 6. The last rank hides
++        # all of the latter's reverse time but none of the former's forward.
++        rows = [{1: (5, 0), 2: (0, 6)}, {1: (0, 0), 2: (0, 0)}, {2: (0, 10)}]
++        self.assertEqual(optimize_partition(5, rows), ((2, 1, 2), 0, 10))
++
++    def test_two_separate_phase_barriers(self):
++        # (1, 3) wins under max(F+R), while (3, 1) has the fastest reverse.
++        rows = [{1: (2, 0), 2: (3, 2), 3: (6, 0)},
++                {1: (0, 0), 2: (1, 1), 3: (0, 4)}]
++        self.assertEqual(optimize_partition(4, rows), ((2, 2), 3, 2))
++
++    def test_reference_breaks_tie_between_thresholds(self):
++        rows = [{2: (3, 1), 3: (1, 3)}, {2: (0, 0), 3: (0, 0)}]
++        self.assertEqual(optimize_partition(5, rows), ((3, 2), 1, 3))
++        self.assertEqual(optimize_partition(5, rows, reference=[2, 3]), ((2, 3), 3, 1))
++
++    def test_lexicographic_order_with_sparse_tables(self):
++        rows = [{3: (0, 0), 1: (0, 0)}] * 2
++        self.assertEqual(optimize_partition(4, rows), ((1, 3), 0, 0))
++        with self.assertRaisesRegex(ValueError, 'No feasible'):
++            optimize_partition(5, rows)
++
++    def test_floating_point_plateau(self):
++        rows = [{2: (1e20, 1), 3: (1e20, 2)}, {2: (0, 0), 3: (0, 0)}]
++        self.assertEqual(optimize_partition(5, rows), ((3, 2), 1e20, 2))
++        self.assertEqual(optimize_partition(5, rows, reference=[2, 3]), ((2, 3), 1e20, 1))
++
++    def test_large_and_exact_times(self):
++        rows = [{2: (1e308, 9e307), 3: (1e308, 1e308)}, {2: (0, 0), 3: (0, 0)}]
++        self.assertEqual(optimize_partition(5, rows), ((2, 3), 1e308, 9e307))
++        small = Fraction(1, 10**30)
++        rows = [{2: (1, small), 3: (1, 2 * small)}, {2: (0, 0), 3: (0, 0)}]
++        self.assertEqual(optimize_partition(5, rows), ((2, 3), 1, small))
++
++    def test_single_rank(self):
++        self.assertEqual(optimize_partition(2, [{2: (1, 4), 5: (0, 0)}]), ((2,), 1, 4))
++
++    def test_invalid_inputs(self):
++        one = {1: (1, 1)}
++        for n in [True, 0, -2, 1.0, None]:
++            with self.subTest(n=n), self.assertRaises(ValueError):
++                optimize_partition(n, [one])
++        for costs in [None, one, [], [one, one], [None], [{}], [[(1, (1, 1))]],
++                      [{2: (0, 0)}], [{False: (0, 0)}], [{1.0: (0, 0)}],
++                      [{-1: (0, 0)}], [{0: (0, 0)}]]:
++            with self.subTest(costs=costs), self.assertRaises(ValueError):
++                optimize_partition(1, costs)
++        for pair in [None, (0,), (1, 2, 3), '00', {1, 2}, (False, 0), (None, 0),
++                     (1, -1), (math.inf, 1), (0, math.nan), (1j, 1), ('1', 1)]:
++            with self.subTest(pair=pair), self.assertRaises(ValueError):
++                optimize_partition(1, [{1: pair}])
++        for ref in [[], [2], [0, 2], [1.0, 1], [True, 1], [1, 2], {1, 2}]:
++            with self.subTest(reference=ref), self.assertRaises(ValueError):
++                optimize_partition(2, [one, one], reference=ref)
++
++    def test_random_sparse_tables_against_exhaustive_oracle(self):
++        rng = Random(93632)
++        for trial in range(800):
++            ranks = rng.randint(1, 4)
++            n = rng.randint(ranks, min(16, 6 * ranks))
++            rows = []
++            for _ in range(ranks):
++                widths = rng.sample(range(1, 7), rng.randint(2, 6))
++                rows.append({w: (rng.randrange(6), rng.randrange(6)) for w in widths})
++            reference = None
++            if trial % 2:
++                cuts = [0, *sorted(rng.sample(range(1, n), ranks - 1)), n]
++                reference = [b - a for a, b in zip(cuts, cuts[1:])]
++            expected = _exhaustive(n, rows, reference)
++            with self.subTest(trial=trial, n=n, rows=rows, reference=reference):
++                if expected is None:
++                    with self.assertRaises(ValueError):
++                        optimize_partition(n, rows, reference=reference)
++                else:
++                    self.assertEqual(optimize_partition(n, rows, reference=reference), expected)
++
++    def test_dense_eight_rank_table(self):
++        rows = [{w: (w, 2 * w) for w in range(1, 257)} for _ in range(8)]
++        self.assertEqual(optimize_partition(256, rows), ((32,) * 8, 32, 64))
++
++
++if __name__ == '__main__':
++    unittest.main()
+--- /dev/null
++++ b/flow_imb_optimized/tests/test_plan_cache.py
+@@ -0,0 +1,129 @@
++from hashlib import sha256
++import json
++from pathlib import Path
++from tempfile import TemporaryDirectory
++import unittest
++from unittest.mock import patch
++
++from flow_imb_optimized._plan_cache import load_plan, plan_key, save_plan
++
++
++def example(**overrides):
++    request = dict(n=49, device_ids=['GPU-a', 'GPU-b', 'GPU-c', 'GPU-d'],
++                   settings=dict(ckpt_step=40, solver={'rtol': 1e-6, 'tf32': False}),
++                   runtime=dict(torch='2.5.1', links=[[0, 1], [1, 2]]),
++                   source={'pipeline.py': 'abc', 'kernel.cu': 'def'})
++    request.update(overrides)
++    return plan_key(**request)
++
++
++class PlanKeyTests(unittest.TestCase):
++    def test_all_fields_and_array_order_matter_but_dict_order_does_not(self):
++        key = example()
++        self.assertEqual(key, example(settings={'solver': {'tf32': False, 'rtol': 1e-6},
++                                                'ckpt_step': 40}))
++        self.assertEqual(key, example(device_ids=('GPU-a', 'GPU-b', 'GPU-c', 'GPU-d')))
++        for change in [dict(n=50), dict(device_ids=['GPU-b', 'GPU-a', 'GPU-c', 'GPU-d']),
++                       dict(device_ids=['GPU-a', 'GPU-b', 'GPU-c', 'GPU-e']),
++                       dict(settings=dict(ckpt_step=40, solver={'rtol': 1e-6, 'tf32': True})),
++                       dict(runtime=dict(torch='2.5.1', links=[[1, 2], [0, 1]])),
++                       dict(runtime=dict(torch='2.5.1', links=[[0, 1], [1, 2]], driver='550')),
++                       dict(source={'pipeline.py': 'abc', 'kernel.cu': 'xyz'}),
++                       dict(source='abc')]:
++            with self.subTest(change=change):
++                self.assertNotEqual(key, example(**change))
++
++    def test_requires_valid_shape_and_unique_ids_in_rank_order(self):
++        for n in (0, -1, False, 49.0, 3):
++            with self.subTest(n=n), self.assertRaises(ValueError):
++                example(n=n)
++        for ids in (None, [], 'ab', {'a', 'b'}, ['a', 'a'], ['a', ''], [' a'], [None], [0]):
++            with self.subTest(ids=ids), self.assertRaises(ValueError):
++                example(device_ids=ids)
++
++    def test_requires_nonempty_finite_json_contexts(self):
++        for field in ('settings', 'runtime', 'source'):
++            for value in (None, {}, [], '', ' ', {'a': [{1: 'x'}]}, {'a': object()},
++                          {'a': [float('nan')]}, {'a': float('inf')}, {'a': -float('inf')}):
++                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
++                    example(**{field: value})
++        for field in ('settings', 'runtime'):
++            with self.assertRaises(ValueError):
++                example(**{field: 'text'})
++
++
++class PlanCacheTests(unittest.TestCase):
++    counts = (10, 13, 13, 13)
++    peaks = (200, 180, 220, 190)
++
++    def setUp(self):
++        directory = TemporaryDirectory()
++        self.addCleanup(directory.cleanup)
++        self.path = Path(directory.name) / 'plans' / 'plan.json'
++        self.key = example()
++
++    def test_round_trip_checks_each_rank_and_only_keeps_latest_record(self):
++        self.assertIsNone(load_plan(self.path, self.key, self.peaks))
++        save_plan(str(self.path), self.key, list(self.counts), self.peaks)
++        self.assertEqual(load_plan(self.path, self.key, list(self.peaks)), self.counts)
++        self.assertEqual(load_plan(self.path, self.key, [300] * 4), self.counts)
++        self.assertIsNone(load_plan(self.path, self.key, [300, 300, 219, 300]))
++        other = example(n=64, device_ids=['GPU-b', 'GPU-c'], source='hash')
++        self.assertIsNone(load_plan(self.path, other, [300, 300]))
++        save_plan(self.path, other, [30, 34], [250, 250])
++        self.assertEqual(load_plan(self.path, other, [300, 300]), (30, 34))
++        self.assertIsNone(load_plan(self.path, self.key, self.peaks))
++
++    def test_corruption_including_plausible_numbers_is_a_miss(self):
++        save_plan(self.path, self.key, self.counts, self.peaks)
++        record = json.loads(self.path.read_text())
++        for data in (b'', b'\xff', b'{', b'null', b'[]', b'{}',
++                     b'{"counts":[],' + self.path.read_bytes()[1:],
++                     json.dumps(dict(record, counts=[11, 12, 13, 13])).encode(),
++                     json.dumps(dict(record, peaks=[200, 180, 210, 190])).encode(),
++                     json.dumps(dict(record, peaks=[200, 180, float('nan'), 190])).encode(),
++                     json.dumps(dict(record, sha256='wrong')).encode()):
++            with self.subTest(data=data):
++                self.path.write_bytes(data)
++                self.assertIsNone(load_plan(self.path, self.key, self.peaks))
++
++    def test_checks_partition_even_if_checksum_matches(self):
++        self.path.parent.mkdir()
++        for counts, peaks in (([12] * 4, self.peaks), ([True, 16, 16, 16], self.peaks),
++                              (self.counts, [1] * 3), (self.counts, [1, 2, 3, 0])):
++            record = dict(key=self.key, counts=counts, peaks=peaks)
++            raw = json.dumps(record, sort_keys=True, separators=(',', ':')).encode()
++            record['sha256'] = sha256(raw).hexdigest()
++            self.path.write_text(json.dumps(record))
++            with self.subTest(counts=counts, peaks=peaks):
++                self.assertIsNone(load_plan(self.path, self.key, self.peaks))
++
++    def test_bad_arguments_raise_even_on_missing_file(self):
++        for invalid in (None, [], '1234', [10, 13], [0, 13, 13, 23], [10, 13, -1, 27],
++                        [True, 16, 16, 16], [10.0, 13, 13, 13], [10, '13', 13, 13]):
++            with self.subTest(invalid=invalid):
++                with self.assertRaises(ValueError):
++                    save_plan(self.path, self.key, invalid, self.peaks)
++                with self.assertRaises(ValueError):
++                    save_plan(self.path, self.key, self.counts, invalid)
++                with self.assertRaises(ValueError):
++                    load_plan(self.path, self.key, invalid)
++        with self.assertRaises(ValueError):
++            save_plan(self.path, self.key, [12] * 4, self.peaks)
++        for path, key in ((None, self.key), ('', self.key), (self.path, None),
++                          (self.path, ''), (self.path, 'bad')):
++            with self.assertRaises(ValueError):
++                save_plan(path, key, self.counts, self.peaks)
++            with self.assertRaises(ValueError):
++                load_plan(path, key, self.peaks)
++        self.assertFalse(self.path.exists())
++
++    def test_failed_replace_leaves_previous_record_and_no_temporary_file(self):
++        save_plan(self.path, self.key, self.counts, self.peaks)
++        with patch('flow_imb_optimized._plan_cache.os.replace', side_effect=PermissionError):
++            with self.assertRaises(PermissionError):
++                save_plan(self.path, self.key, (11, 12, 13, 13), self.peaks)
++        self.assertEqual(load_plan(self.path, self.key, self.peaks), self.counts)
++        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
++        with self.assertRaises(IsADirectoryError):
++            load_plan(self.path.parent, self.key, self.peaks)

@@ -1,0 +1,73 @@
+--- a/flow_imb_optimized/tests/test_stage_eta.py
++++ b/flow_imb_optimized/tests/test_stage_eta.py
+@@ -1,9 +1,10 @@
+ """Instance-local DOPRI5 callbacks, bounded eta packets and inverse operator parity."""
+ import unittest
++from unittest.mock import patch
+ 
+ import torch
+ 
+-from flow_imb_optimized import ode_lowmem as ode, rhs_kernels as kernels
++from flow_imb_optimized import ode_lowmem as ode, rhs_kernels as kernels, stage_eta
+ from flow_imb_optimized.optimization import OptimizationOptions
+ from flow_imb_optimized.stage_eta import produce_eta_interval, replay_eta_packet
+ from flow_imb_optimized.torch_flow import _ex_helper_torch, _no_helper_torch
+@@ -74,6 +75,58 @@
+                     for actual,expected in zip(ops,reference):
+                         torch.testing.assert_close(actual,expected,rtol=1e-6,atol=1e-6)
+ 
++    @torch.no_grad()
++    def test_forward_endpoint_controller_accept_reject_and_subdivide(self):
++        n = 4
++        masks = (_ex_helper_torch(n, 'cpu'), _no_helper_torch(n, 'cpu'))
++        generator = torch.Generator().manual_seed(934)
++        initial = tuple(torch.randn(shape, generator=generator) * .4
++                        for shape in ((n, n), (n,) * 4))
++        opts = OptimizationOptions()
++        h, history, _ = stage_eta.produce_forward_eta_interval(
++            initial, masks, .001, None, rtol=1e-7, atol=1e-7, optimizations=opts,
++            emit=lambda *packet: None)
++        self.assertFalse(stage_eta._use_fast_forward_controller(h, opts))
++
++        def snapshot(tensor):
++            return tensor.dtype, tensor.shape, tensor.contiguous().numpy().tobytes()
++
++        def run(seed, delta, limit, enable):
++            packets = []
++
++            def emit(payload, flags, final):
++                packets.append((tuple(map(snapshot, payload)), flags, final))
++
++            with patch.object(stage_eta, '_use_fast_forward_controller', return_value=enable), \
++                 patch.object(stage_eta, '_forward_endpoint_trial', wraps=stage_eta._forward_endpoint_trial) as trial:
++                endpoint, carried, nfe = stage_eta.produce_forward_eta_interval(
++                    h, masks, delta, seed, rtol=1e-7, atol=1e-7, optimizations=opts,
++                    emit=emit, max_attempts=limit)
++            state = (*endpoint, carried.last_dt, carried.f1, *carried.eta)
++            return (tuple(map(snapshot, state)), nfe, packets), trial.call_count
++
++        # A forced large trial at delta=.2 rejects on this real Hamiltonian.
++        # The shorter suggestion takes multiple steps in the reference loop.
++        cases = ((1., .001, 'accept'), (1., .2, 'reject'),
++                 (.001, .2, 'subdivide'), (.01, .01, 'accept'))
++        for limit in (1, 3):
++            for suggestion, delta, path in cases:
++                with self.subTest(limit=limit, suggestion=suggestion, delta=delta):
++                    seed = history._replace(last_dt=torch.tensor(suggestion, dtype=torch.float64))
++                    expected, generic_trials = run(seed, delta, limit, False)
++                    actual, fast_trials = run(seed, delta, limit, True)
++                    self.assertEqual(generic_trials, 0)
++                    self.assertEqual(fast_trials, int(path != 'subdivide'))
++                    self.assertEqual(actual, expected)
++                    flags = [flag for _, packet_flags, _ in actual[2] for flag in packet_flags]
++                    if path == 'reject':
++                        self.assertFalse(flags[0])
++                        self.assertTrue(any(flags[1:]))
++                    elif path == 'subdivide':
++                        self.assertGreater(sum(flags), 1)
++                    else:
++                        self.assertEqual(flags, [True])
++
+ 
+ if __name__ == '__main__':
+     unittest.main()

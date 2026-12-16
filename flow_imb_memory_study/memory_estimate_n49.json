@@ -1,0 +1,165 @@
+{
+  "assumptions": {
+    "n": 49,
+    "batch": 49,
+    "intervals": 2000,
+    "checkpoint_step": 40,
+    "segment_slots": 1,
+    "imaginary": true,
+    "dtype": "float32",
+    "gpu_allocator_cache_included": false
+  },
+  "elements": {
+    "n2": 2401,
+    "n3": 117649,
+    "n4": 5764801,
+    "n5": 282475249
+  },
+  "bytes": {
+    "h2": 9604,
+    "h4": 23059204,
+    "op2": 470596,
+    "op4": 1129900996,
+    "h_pair": 23068808,
+    "operator_real_pair": 1130371592,
+    "operator_components": 2260743184,
+    "ode_state": 2283811992,
+    "flatten_input": 2283811992,
+    "two_point_solution": 4567623984,
+    "rk_current_k": 15986683944,
+    "rk_previous_k_backing": 15986683944,
+    "rk_weighted_product_max": 15986683944,
+    "interpolation_coefficient_logical_sum": 11419059960,
+    "endpoint_clone": 2283811992,
+    "largest_finite_bool": 282475249,
+    "segment": 945821128,
+    "segment_stack_source_plus_dest": 1891642256,
+    "masks_on_h_gpu": 138355224,
+    "dense_checkpoint": 23068808,
+    "cpu_dense_checkpoints": 1176509208,
+    "cpu_full_h_trajectory": 46160684808,
+    "dopri5_model_34": 77649607728,
+    "dopri5_model_40": 91352479680,
+    "tensor_budget_model_low": 78756852888,
+    "tensor_budget_model_high": 92459724840
+  },
+  "checkpoint_count": 51,
+  "segment_points_max": 41,
+  "checkpoint_coo": [
+    {
+      "retained_fraction": 0.01,
+      "retained_elements": 57649,
+      "bytes_per_checkpoint": 470796,
+      "bytes_all": 24010596
+    },
+    {
+      "retained_fraction": 0.05,
+      "retained_elements": 288241,
+      "bytes_per_checkpoint": 2315532,
+      "bytes_all": 118092132
+    },
+    {
+      "retained_fraction": 0.1,
+      "retained_elements": 576481,
+      "bytes_per_checkpoint": 4621452,
+      "bytes_all": 235694052
+    },
+    {
+      "retained_fraction": 0.2,
+      "retained_elements": 1152961,
+      "bytes_per_checkpoint": 9233292,
+      "bytes_all": 470897892
+    },
+    {
+      "retained_fraction": 0.5,
+      "retained_elements": 2882401,
+      "bytes_per_checkpoint": 23068812,
+      "bytes_all": 1176509412
+    }
+  ],
+  "checkpoint_rsvd": [
+    {
+      "rank": 8,
+      "bytes_per_checkpoint": 182508,
+      "bytes_all": 9307908
+    },
+    {
+      "rank": 16,
+      "bytes_per_checkpoint": 336204,
+      "bytes_all": 17146404
+    },
+    {
+      "rank": 32,
+      "bytes_per_checkpoint": 643596,
+      "bytes_all": 32823396
+    },
+    {
+      "rank": 64,
+      "bytes_per_checkpoint": 1258380,
+      "bytes_all": 64177380
+    }
+  ],
+  "hypothetical_operator_compression": {
+    "note": "not implemented; factor/index storage only, excludes workspaces",
+    "coo": [
+      {
+        "retained_fraction": 0.01,
+        "bytes": 22598024
+      },
+      {
+        "retained_fraction": 0.05,
+        "bytes": 112990104
+      },
+      {
+        "retained_fraction": 0.1,
+        "bytes": 225980200
+      }
+    ],
+    "lowrank": [
+      {
+        "rank": 8,
+        "bytes": 7531104
+      },
+      {
+        "rank": 16,
+        "bytes": 15062208
+      },
+      {
+        "rank": 32,
+        "bytes": 30124416
+      },
+      {
+        "rank": 64,
+        "bytes": 60248832
+      }
+    ]
+  },
+  "GiB": {
+    "h2": 8.944422006607056e-06,
+    "h4": 0.02147555723786354,
+    "op2": 0.00043827667832374573,
+    "op4": 1.0523023046553135,
+    "h_pair": 0.021484501659870148,
+    "operator_real_pair": 1.0527405813336372,
+    "operator_components": 2.1054811626672745,
+    "ode_state": 2.1269656643271446,
+    "flatten_input": 2.1269656643271446,
+    "two_point_solution": 4.253931328654289,
+    "rk_current_k": 14.888759650290012,
+    "rk_previous_k_backing": 14.888759650290012,
+    "rk_weighted_product_max": 14.888759650290012,
+    "interpolation_coefficient_logical_sum": 10.634828321635723,
+    "endpoint_clone": 2.1269656643271446,
+    "largest_finite_bool": 0.2630755761638284,
+    "segment": 0.8808645680546761,
+    "segment_stack_source_plus_dest": 1.7617291361093521,
+    "masks_on_h_gpu": 0.12885334342718124,
+    "dense_checkpoint": 0.021484501659870148,
+    "cpu_dense_checkpoints": 1.0957095846533775,
+    "cpu_full_h_trajectory": 42.990487821400166,
+    "dopri5_model_34": 72.31683258712292,
+    "dopri5_model_40": 85.07862657308578,
+    "tensor_budget_model_low": 73.34803500026464,
+    "tensor_budget_model_high": 86.10982898622751
+  }
+}

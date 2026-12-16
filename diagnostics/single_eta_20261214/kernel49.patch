@@ -1,0 +1,106 @@
+--- a/flow_imb_optimized/kernels/head_middle.py
++++ b/flow_imb_optimized/kernels/head_middle.py
+@@ -36,7 +36,7 @@
+ def available_for(dst, eta4, o2):
+     if not enabled() or triton is None or not dst.is_cuda or torch.version.hip is not None:
+         return False
+-    return (dst.ndim == 5 and 11 <= dst.shape[0] <= 13 and dst.shape[1:] == (49,) * 4
++    return (dst.ndim == 5 and dst.shape[0] in (11, 12, 13, 49) and dst.shape[1:] == (49,) * 4
+             and eta4.shape == dst.shape[1:] and o2.shape == (dst.shape[0], 49, 49)
+             and dst.device == eta4.device == o2.device
+             and dst.dtype == eta4.dtype == o2.dtype == torch.float32
+--- a/flow_imb_optimized/kernels/native_head.py
++++ b/flow_imb_optimized/kernels/native_head.py
+@@ -132,7 +132,7 @@
+     """After head_middle.available_for, overwrite dst or let the caller rebuild it."""
+     device = dst.device
+     if (sys.platform != 'linux' or not dst.is_cuda or os.environ.get('QDS_DISABLE_NATIVE_HEAD')
+-            or dst.ndim != 5 or dst.shape[1:] != (49,)*4 or dst.shape[0] not in (11, 12, 13)
++            or dst.ndim != 5 or dst.shape[1:] != (49,)*4 or dst.shape[0] not in (11, 12, 13, 49)
+             or eta4.shape != dst.shape[1:] or o2.shape != (dst.shape[0], 49, 49)
+             or not all(t.device == device and t.dtype == torch.float32 and t.is_contiguous()
+                        for t in (dst, eta4, o2))
+--- a/flow_imb_optimized/kernels/triton_tail.py
++++ b/flow_imb_optimized/kernels/triton_tail.py
+@@ -238,7 +238,7 @@
+ 
+ def _use_grouped_t7(o4, no, apply_mask, block_cd, num_warps):
+     batch, n = o4.shape[:2]
+-    return (((n == 49 and batch in (11, 12, 13)) or (n == 64 and batch == 16))
++    return (((n == 49 and batch in (11, 12, 13, 49)) or (n == 64 and batch == 16))
+             and apply_mask and no.numel() == n**4
+             and block_cd == 64 and num_warps == 4
+             and not torch.backends.cuda.matmul.allow_tf32
+--- a/flow_imb_optimized/tests/test_grouped_t7.py
++++ b/flow_imb_optimized/tests/test_grouped_t7.py
+@@ -15,7 +15,7 @@
+ 
+     def test_dispatch_preserves_custom_masks_and_overrides(self):
+         with patch.object(tt, '_failed_grouped_t7', set()):
+-            for n, b in ((49, 11), (49, 12), (49, 13), (64, 16)):
++            for n, b in ((49, 11), (49, 12), (49, 13), (49, 49), (64, 16)):
+                 x = torch.empty((b,) + (n,)*4, device='meta')
+                 no = torch.empty(n**4, device='meta')
+                 self.assertTrue(tt._use_grouped_t7(x, no, True, 64, 4))
+@@ -32,7 +32,7 @@
+         if not tt.triton_available() or torch.cuda.mem_get_info()[0] < 5 * 2**30:
+             self.skipTest('requires Triton and 5 GiB free GPU memory')
+         gen = torch.Generator(device='cuda').manual_seed(1213)
+-        for n, b in ((49, 11), (49, 12), (49, 13), (64, 16)):
++        for n, b in ((49, 11), (49, 12), (49, 13), (49, 49), (64, 16)):
+             with self.subTest(n=n, batch=b):
+                 def rand(size):
+                     return torch.randn(size, generator=gen, device='cuda', dtype=torch.float32)
+--- a/flow_imb_optimized/tests/test_head_middle.py
++++ b/flow_imb_optimized/tests/test_head_middle.py
+@@ -27,13 +27,13 @@
+                 patch.object(head_middle, '_failed', set()):
+             shape = (49,) * 4
+             eta4 = tensor(shape)
+-            for width in (10, 11, 12, 13, 14):
++            for width in (10, 11, 12, 13, 14, 48, 49, 50):
+                 out = tensor((width, *shape))
+                 o2 = tensor((width, 49, 49))
+                 os.environ['QDS_N49_FUSED_HEAD'] = '0'
+                 self.assertFalse(head_middle.available_for(out, eta4, o2))
+                 os.environ['QDS_N49_FUSED_HEAD'] = '1'
+-                self.assertEqual(head_middle.available_for(out, eta4, o2), 11 <= width <= 13)
++                self.assertEqual(head_middle.available_for(out, eta4, o2), 11 <= width <= 13 or width == 49)
+             out, o2 = tensor((11, *shape)), tensor((11, 49, 49))
+             for value in (out, eta4, o2):
+                 value.is_contiguous.return_value = False
+@@ -76,7 +76,9 @@
+         with patch.dict(os.environ), \
+                 patch.object(head_middle, '_used', set()), patch.object(head_middle, '_failed', set()):
+             eta4 = torch.randint(-2, 3, (n,) * 4, device='cuda', dtype=torch.float32)
+-            for width in (11, 12, 13):
++            for width in (11, 12, 13, 49):
++                if width == 49 and torch.cuda.mem_get_info()[0] < 6 * 2**30:
++                    continue
+                 o2 = torch.randint(-2, 3, (width, n, n), device='cuda', dtype=torch.float32)
+                 os.environ['QDS_N49_FUSED_HEAD'] = '0'
+                 expected = rhs_kernels.head_terms(eta4, o2, width, n)
+@@ -100,7 +102,9 @@
+         with patch.dict(os.environ, {'QDS_N49_FUSED_HEAD': '1'}), \
+                 patch.object(head_middle, '_used', set()), patch.object(head_middle, '_failed', set()):
+             eta = torch.randn((n,) * 4, generator=gen, device='cuda', dtype=torch.float32)
+-            for width in (11, 12, 13):
++            for width in (11, 12, 13, 49):
++                if width == 49 and torch.cuda.mem_get_info()[0] < 6 * 2**30:
++                    continue
+                 op = torch.randn((width, n, n), generator=gen, device='cuda', dtype=torch.float32)
+                 expected = eta.new_empty((width, n, n, n, n))
+                 t0 = expected.view(width, n**3, n)
+--- a/flow_imb_optimized/tests/test_native_head.py
++++ b/flow_imb_optimized/tests/test_native_head.py
+@@ -53,7 +53,9 @@
+                 patch.object(native_head, '_failed', set()), patch.object(head_middle, '_failed', set()), \
+                 patch.object(head_middle, '_used', set()), torch.cuda.stream(torch.cuda.Stream()):
+             a = rand(n**4+1)[1:].view((n,)*4)
+-            for width in (11, 12, 13):
++            for width in (11, 12, 13, 49):
++                if width == 49 and torch.cuda.mem_get_info()[0] < 6 * 2**30:
++                    continue
+                 b = rand((width, n, n))
+                 offset = width*n*n
+                 dst = rand(offset+width*n**4)[offset:].view(width,n,n,n,n)

@@ -1,0 +1,24 @@
+--- a/flow_imb_optimized/kernels/triton_tail.py
++++ b/flow_imb_optimized/kernels/triton_tail.py
+@@ -71,7 +71,11 @@
+         out_ptr = (OUT + s * S_STRIDE + fixed * FIX_OUT_STRIDE
+                    + rows[:, None] * OUT_ROW_STRIDE + cd[None, :])
+         value = tl.load(out_ptr, mask=tile_mask, other=0.0) + acc
+-        if APPLY_MASK:
++        if APPLY_MASK == 2:
++            # Canonical NO[a,b,c,d] = (a != c) and (b != d), fixed=b.
++            keep = (rows[:, None] != (cd // N)[None, :]) & (fixed != cd % N)[None, :]
++            value *= keep.to(tl.float32)
++        elif APPLY_MASK:
+             mask = tl.load(NO + fixed * NO_FIX_STRIDE
+                            + rows[:, None] * NO_ROW_STRIDE + cd[None, :],
+                            mask=tile_mask, other=0.0)
+@@ -160,6 +164,8 @@
+     batch = o4.shape[0]
+     cd = n * n
+     grid = (triton.cdiv(cd, block_cd), n, batch)
++    if (apply_mask and not no.is_inference() and getattr(no, '_qds_no', None) == (n, no._version)):
++        apply_mask = 2
+     _mode_contract_kernel[grid](
+         o4, weight, out, no,
+         n ** 4, fix_o, fix_out, o_p_stride, out_row_stride, n * n, n ** 3,

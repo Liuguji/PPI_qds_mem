@@ -1,0 +1,164 @@
+--- a/flow_imb_optimized/forward_process.py
++++ b/flow_imb_optimized/forward_process.py
+@@ -132,7 +132,7 @@
+ 
+ 
+ class ForwardProcesses:
+-    def __init__(self, devices, ranges, owner, h2, h4, rhs_backend, options):
++    def __init__(self, devices, ranges, owner, h2, h4, rhs_backend, options, *, window=1):
+         self.devices = devices
+         self.ranges = ranges
+         self.owner = owner
+@@ -142,6 +142,9 @@
+         self.options = options
+         self.workers = {}
+         self.owner_pool = None
++        self.window = window
++        self.submitted = 0
++        self.completed = {}
+ 
+     def __enter__(self):
+         if os.name != 'posix':
+@@ -197,17 +200,36 @@
+         return data
+ 
+     def start_interval(self, delta):
+-        for conn, _ in self.workers.values():
+-            conn.send(delta)
++        for rank, (conn, _) in self.workers.items():
++            try:
++                conn.send(delta)
++            except (EOFError, OSError):
++                # The peer may already have sent a typed solver error while the
++                # owner advanced. Read it before propagating a transport error.
++                self._acknowledge(rank, self.submitted)
++                raise
++        self.submitted += 1
+ 
+     def solve_owner(self, solve, item):
+         return self.owner_pool.submit(solve, item).result()
+ 
+-    def finish_interval(self):
++    def _acknowledge(self, rank, required):
++        done = self.completed.get(rank, 0)
++        conn, _ = self.workers[rank]
++        while done < required or (self.window > 1 and done < self.submitted and conn.poll()):
++            self._receive(rank, 'solved')
++            done += 1
++        self.completed[rank] = done
++
++    def finish_interval(self, *, drain=False):
++        # Only the owner determines convergence. Commands already sent refer
++        # to exactly the original grid prefix; a peer never speculates past it.
++        required = self.submitted if drain else max(0, self.submitted - self.window + 1)
+         for rank in self.workers:
+-            self._receive(rank, 'solved')
++            self._acknowledge(rank, required)
+ 
+     def final_states(self):
++        self.finish_interval(drain=True)
+         for conn, _ in self.workers.values():
+             conn.send(None)
+         for rank, (conn, proc) in self.workers.items():
+--- a/flow_imb_optimized/forward_snapshot.py
++++ b/flow_imb_optimized/forward_snapshot.py
+@@ -171,7 +171,7 @@
+     'method', 'rtol', 'atol', 'ode_error_control', 'solver', 'substeps', 'forward_checkpoint_end_step',
+     'check_operator_finite', 'check_backward_h', 'check_rhs_finite',
+     'reverse_max_step', 'rhs_backend', 'ode_backend', 'optimizations', 'reverse_operator_batch_size',
+-    'multigpu_trial_graph', 'forward_executor', 'reverse_eta_broadcast',
++    'multigpu_trial_graph', 'forward_executor', 'forward_process_window', 'reverse_eta_broadcast',
+     'prefetch', 'async_checkpoint_d2h', 'replay_max_points',
+     'operator_counts', 'checkpoint_prefetch_slots', 'checkpoint_prefetch_ahead',
+     'segment_slots', 'max_segment_slots',
+@@ -266,7 +266,7 @@
+     # Older manifests predate the optional executors and used their defaults.
+     parameters = inspect.signature(implementation).parameters
+     defaults = {key: parameters[key].default for key in
+-                ('forward_checkpoint_end_step', 'forward_executor', 'reverse_eta_broadcast')
++                ('forward_checkpoint_end_step', 'forward_executor', 'forward_process_window', 'reverse_eta_broadcast')
+                 if key in parameters}
+     saved = {**defaults, **saved}
+     changes={}
+--- a/flow_imb_optimized/pipeline.py
++++ b/flow_imb_optimized/pipeline.py
+@@ -245,6 +245,7 @@
+     multigpu_trial_graph=True,
+     forward_executor='thread',
+     reverse_eta_broadcast=False,
++    forward_process_window=1,
+ ):
+     """使用 CPU 检查点的实验性耦合流计算；独立于 flow_imb。
+ 
+@@ -400,6 +401,12 @@
+     )
+     if not isinstance(reverse_eta_broadcast, (bool, np.bool_)):
+         raise ValueError('reverse_eta_broadcast must be boolean')
++    if (isinstance(forward_process_window, (bool, np.bool_)) or
++            not isinstance(forward_process_window, (int, np.integer)) or forward_process_window < 1):
++        raise ValueError('forward_process_window must be a positive integer')
++    forward_process_window = int(forward_process_window)
++    if forward_executor != 'process' and forward_process_window != 1:
++        raise ValueError("forward_process_window > 1 requires forward_executor='process'")
+     if forward_executor not in ('thread', 'process', 'eta'):
+         raise ValueError("forward_executor must be 'thread', 'process' or 'eta'")
+     if not isinstance(multigpu_trial_graph, (bool, np.bool_)):
+@@ -866,7 +873,7 @@
+                 process_start = time.perf_counter()
+                 from .forward_process import ForwardProcesses
+                 executor = ForwardProcesses(forward_devices, forward_ranges, owner_rank,
+-                    owner_h2, owner_h4, rhs_backend, interval_options)
++                    owner_h2, owner_h4, rhs_backend, interval_options, window=forward_process_window)
+             elif eta_forward:
+                 from .forward_eta import ForwardEtaBroadcast
+                 executor = ForwardEtaBroadcast(forward_devices, owner_rank, forward_masks, forward_states,
+@@ -926,6 +933,7 @@
+                         flow_time=float(grid[final_step]), h2_offdiag_max=off2,
+                         elapsed_s=time.perf_counter() - started))
+               if process_forward:
++                forward_pool.finish_interval(drain=True)
+                 handoff_start = time.perf_counter()
+                 for rank, state, metrics in forward_pool.final_states():
+                     forward_states[rank] = state
+@@ -1034,6 +1042,7 @@
+             return dict(forward_snapshot=str(save_forward_to), forward_only=True,
+                 full_pipeline_completed=False, steps_evolved=final_step, converged=converged,
+                 forward_executor=forward_executor, forward_eta_metrics=forward_eta_metrics,
++                forward_process_window=forward_process_window,
+                 forward_process_workers=forward_worker_metrics,
+                 forward_process_startup_s=process_startup_s, forward_process_handoff_s=process_handoff_s,
+                 optimization_config=optimizations,
+@@ -2352,6 +2361,7 @@
+         'reverse_eta_metrics': eta_exchange.metrics if eta_exchange is not None else None,
+         'forward_eta_metrics': forward_eta_metrics,
+         'forward_executor': forward_executor, 'forward_process_workers': forward_worker_metrics,
++        'forward_process_window': forward_process_window,
+         'forward_process_startup_s': process_startup_s, 'forward_process_handoff_s': process_handoff_s,
+         'nfe': nfe, 'ode_solves': solves, 'joint_trial_graph_ranks': graph_ranks,
+         'joint_trial_graph_setup_s': graph_setup_s,
+--- a/flow_imb_optimized/tests/test_forward_process.py
++++ b/flow_imb_optimized/tests/test_forward_process.py
+@@ -13,6 +13,23 @@
+ 
+ 
+ class ForwardProcessTests(unittest.TestCase):
++    def test_window_limits_unacknowledged_steps_and_drains_exact_prefix(self):
++        from unittest.mock import Mock
++        ranks = ForwardProcesses([torch.device('cpu')] * 2, [(0, 1), (1, 2)], 0,
++                                 torch.eye(2), torch.zeros((2,)*4), 'reference', {}, window=3)
++        peer = Mock()
++        peer.poll.return_value = False
++        peer.recv.return_value = ('solved', None)
++        ranks.workers[1] = peer, None
++        for step in range(1, 8):
++            ranks.start_interval(float(step))
++            ranks.finish_interval()
++            self.assertEqual(ranks.completed[1], max(0, step-2))
++        ranks.finish_interval(drain=True)
++        self.assertEqual(peer.recv.call_count, 7)
++        self.assertEqual([args.args[0] for args in peer.send.call_args_list],
++                         [float(i) for i in range(1, 8)])
++
+     def test_unknown_executor_fails_before_cuda_initialization(self):
+         with self.assertRaisesRegex(ValueError, 'forward_executor'):
+             flow_imb_memory_pipeline(4, {}, forward_executor='unknown')

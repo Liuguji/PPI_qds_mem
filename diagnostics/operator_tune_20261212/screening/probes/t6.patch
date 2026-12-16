@@ -1,0 +1,51 @@
+--- a/flow_imb_optimized/kernels/triton_tail.py
++++ b/flow_imb_optimized/kernels/triton_tail.py
+@@ -199,16 +199,44 @@
+     return _mode_contracts_launch(o4, eta2, out, no, apply_mask)
+ 
+ 
++
++def _bmm_t6(o4, eta2, out, mode):
++    # Flatten s,a into the batch dimension. Each (s,a) GEMM has shape
++    # [n,n] @ [n,n**2], sharing the same W = eta2.T on the GPU.
++    n = eta2.shape[0]
++    lhs = eta2.T
++    if mode == 'packed':
++        lhs = lhs.contiguous()
++    if mode == 'each':
++        w = lhs.expand(n, -1, -1)
++        for x, dst in zip(o4.unbind(), out.unbind()):
++            dst.view(n, n, n*n).baddbmm_(w, x.view(n, n, n*n), alpha=-1.)
++        return
++    x = o4.view(-1, n, n*n)
++    dst = out.view_as(x)
++    w = lhs.expand(x.shape[0], -1, -1)
++    if mode == 'repeat':
++        w = w.contiguous()
++    if mode == 'reverse':
++        dst.transpose(1, 2).baddbmm_(x.transpose(1, 2), w.transpose(1, 2), alpha=-1.)
++    else:
++        dst.baddbmm_(w, x, alpha=-1.)
++
++
+ def _mode_contracts_launch(o4, eta2, out, no, apply_mask):
+-    weight_t = eta2.t().contiguous()
+     n = eta2.shape[0]
+     block_cd = _env_int(_CD_ENV, DEFAULT_BLOCK_CD)
+     num_warps = _env_int(_WARPS_ENV, 4)  # 4 warps wins on A100 at block 64
+     # t6: fixed a (n**3), rows are b of out[s,a,b,c,d] (n**2); the contracted
+     # p is the third o4 axis of o4[s,a,p,c,d], so it also steps by n**2.
+-    _launch(o4, weight_t, out, no, fix_o=n ** 3, fix_out=n ** 3,
+-            o_p_stride=n * n, out_row_stride=n * n, alpha=-1.0,
+-            apply_mask=False, block_cd=block_cd, num_warps=num_warps)
++    mode = os.getenv('QDS_T6_BMM', '')
++    if mode in ('broadcast', 'packed', 'reverse', 'repeat', 'each') and not torch.backends.cuda.matmul.allow_tf32:
++        _bmm_t6(o4, eta2, out, mode)
++    else:
++        weight_t = eta2.t().contiguous()
++        _launch(o4, weight_t, out, no, fix_o=n ** 3, fix_out=n ** 3,
++                o_p_stride=n * n, out_row_stride=n * n, alpha=-1.0,
++                apply_mask=False, block_cd=block_cd, num_warps=num_warps)
+     # t7: fixed b (n**2), rows are a of out[s,a,b,c,d] (n**3); the contracted
+     # p is the second o4 axis of o4[s,p,b,c,d], stepping by n**3.
+     _launch(o4, eta2, out, no, fix_o=n * n, fix_out=n * n,

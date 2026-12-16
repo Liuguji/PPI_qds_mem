@@ -1,0 +1,1824 @@
+--- a/flow_imb_optimized/__init__.py
++++ b/flow_imb_optimized/__init__.py
+@@ -6,6 +6,7 @@
+ from .optimization import OptimizationOptions
+ from .memory_pipeline_scheduling import plan_static_operator_counts, select_static_schedule
+ from .eta_planner import EtaPlan, eta_candidates, plan_eta_operator_counts, plan_eta_schedule
++from .segment_planner import plan_eta_segments, calibrate_segment_model
+ from .trajectory_sampling import (
+     OnlineSamplingController, SamplingHardwareProfile, SamplingPlan,
+     dense_hamiltonian_bytes, plan_ppt_checkpoint_schedule, plan_trajectory_sampling,
+@@ -16,6 +17,7 @@
+            'solve_endpoint', 'solve_interval', 'hamiltonian_norm',
+            'plan_static_operator_counts', 'select_static_schedule',
+            'EtaPlan', 'eta_candidates', 'plan_eta_operator_counts', 'plan_eta_schedule',
++           'plan_eta_segments', 'calibrate_segment_model',
+            'OnlineSamplingController', 'SamplingHardwareProfile', 'SamplingPlan',
+            'dense_hamiltonian_bytes', 'plan_ppt_checkpoint_schedule',
+            'plan_trajectory_sampling', 'thin_checkpoint_indices']
+--- /dev/null
++++ b/flow_imb_optimized/_checkpoint_groups.py
+@@ -0,0 +1,49 @@
++"""Pure CPU geometry for grouped reverse replay of saved H checkpoints."""
++
++from collections.abc import Mapping, Set as AbstractSet
++
++from .memory_pipeline_scheduling import _integer
++
++
++def build_checkpoint_groups(boundaries, group_size, *, check_backward_h=False):
++    """Group consecutive chains from the last saved checkpoint towards H0.
++
++    boundaries contains the checkpoint positions on the actual replay mesh.
++    Each left checkpoint supplies its anchor and the reconstructed interior
++    points up to (excluding) the next checkpoint. Only the first group needs
++    the final H. The right anchors for O are consumed in descending order.
++    """
++    size = _integer(group_size, 1, "group_size")
++    if not isinstance(check_backward_h, bool):
++        raise ValueError("check_backward_h must be boolean")
++    if isinstance(boundaries, (Mapping, AbstractSet, str, bytes)):
++        raise ValueError("boundaries must be ordered replay indices")
++    try:
++        mesh = tuple(_integer(x, 0, "boundary") for x in boundaries)
++    except TypeError as exc:
++        raise ValueError("boundaries must be ordered replay indices") from exc
++    if not mesh or mesh[0] != 0 or any(mesh[i] <= mesh[i - 1] for i in range(1, len(mesh))):
++        raise ValueError("boundaries must start at zero and increase strictly")
++
++    plans = []
++    last = len(mesh) - 1
++    for right in range(last, 0, -size):
++        left = max(0, right - size)
++        first = right == last
++        start, end = mesh[left], mesh[right]
++        reverse_left = max(0, start - 1)
++        reverse_right = end if first else end - 1
++        # H0 is used only to complete a deferred backward endpoint check.
++        if reverse_right == reverse_left and not check_backward_h:
++            continue
++        plans.append(dict(
++            checkpoint_idx=left,
++            indices=tuple(range(right - 1, left - 1, -1)),
++            start=start,
++            end=end,
++            reverse_left=reverse_left,
++            reverse_right=reverse_right,
++            first=first,
++            points=end - start + int(first),
++        ))
++    return plans
+--- /dev/null
++++ b/flow_imb_optimized/_group_replay.py
+@@ -0,0 +1,138 @@
++"""Bounded independent H reconstruction chains for a single reverse ETA group."""
++
++from concurrent.futures import ThreadPoolExecutor
++from dataclasses import dataclass
++from itertools import islice
++from math import isfinite
++
++import torch
++
++
++@dataclass(frozen=True)
++class AnchorBatch:
++    """One encoded prefetch slot, containing heterogeneous checkpoints."""
++
++    records: tuple
++
++    @property
++    def tensors(self):
++        return tuple(t for record in self.records for t in record.tensors)
++
++    @property
++    def nbytes(self):
++        return sum(c.nbytes for c in self.records)
++
++    def with_tensors(self, tensors):
++        it = iter(tensors)
++        sentinel = object()
++        payload = tuple(r.with_tensors(islice(it, len(r.tensors))) for r in self.records)
++        if (
++            any(len(a.tensors) != len(b.tensors) for a, b in zip(payload, self.records))
++            or next(it, sentinel) is not sentinel
++        ):
++            raise ValueError("Checkpoint payload length changed")
++        return AnchorBatch(payload)
++
++
++def can_reuse_trial(seed, delta):
++    # The scalar controller's first step is clipped to the explicit step_t.
++    # At equality its endpoint branch can differ, so recompute conservatively.
++    proposal = 0.0 if seed is None else float(seed)
++    return isfinite(proposal) and 0 < delta < proposal
++
++
++class GroupReplay:
++    """One producer owns the pool. Different chains write disjoint anchor slices."""
++
++    def __init__(self, lanes, device, factory, options, h_rhs, masks, stop, decode, grid, mesh):
++        self.device = device
++        self.streams = [torch.cuda.Stream(device=device) for _ in range(lanes - 1)]
++        self.pool = ThreadPoolExecutor(lanes - 1, thread_name_prefix="recompute-H") if lanes > 1 else None
++        self.factory, self.options, self.h_rhs, self.masks = factory, options, h_rhs, masks
++        self.stop, self.decode, self.grid, self.mesh = stop, decode, grid, mesh
++        self.seed = None
++        self.stats = dict(speculative_chains=0, replayed_chains=0, discarded_rhs=0)
++
++    def close(self):
++        if self.pool:
++            self.pool.shutdown(wait=True)
++        for stream in self.streams:
++            stream.synchronize()
++
++    def _chain(self, record, index, offset, dest, stream, seed):
++        # A new FSAL history at every saved anchor. The previous chain
++        # contributes only its step suggestion, never a derivative.
++        phase = "recompute_h"
++        key = (phase, str(self.device))
++        steps = {} if seed is None else {key: seed}
++        solves, hits = {phase: 0}, {phase: 0}
++        nfe = 0
++
++        def rhs(t, state):
++            nonlocal nfe
++            if self.stop.is_set():
++                raise RuntimeError("Hamiltonian recomputation cancelled")
++            nfe += 1
++            return self.h_rhs(*state, *self.masks)[2:]
++
++        with torch.no_grad(), torch.cuda.device(self.device), torch.cuda.stream(stream):
++            solve = self.factory(
++                **self.options,
++                previous_first_steps=steps,
++                previous_derivatives={},
++                solves=solves,
++                derivative_cache_hits=hits,
++            )
++            state = self.decode(record)
++            start, end = self.mesh[index : index + 2]
++            for j in range(start, end):
++                if j > start:
++                    state = solve(rhs, state, self.grid[j] - self.grid[j - 1], phase)
++                dest[0][j - offset].copy_(state[0])
++                dest[1][j - offset].copy_(state[1])
++            return steps.get(key), nfe, solves[phase], hits[phase]
++
++    def run(self, plan, payload, parent, nfe, solves, hits):
++        n = payload.records[0].n
++        dest = tuple(
++            payload.records[0].tensors[0].new_empty(shape)
++            for shape in ((plan["points"], n, n), (plan["points"], n, n, n, n))
++        )
++        entries = list(zip(payload.records, plan["indices"], strict=True))
++        width = 1 + len(self.streams)
++        for lo in range(0, len(entries), width):
++            chain = entries[lo : lo + width]
++            pending = []
++            for stream, (record, idx) in zip(self.streams, chain[1:]):
++                stream.wait_stream(parent)
++                for t in (*record.tensors, *dest):
++                    t.record_stream(stream)
++                start = self.mesh[idx]
++                delta = self.grid[start + 1] - self.grid[start]
++                task = self.pool.submit(self._chain, record, idx, plan["start"], dest, stream, 2 * delta)
++                pending.append((stream, task, delta))
++            for lane, (record, idx) in enumerate(chain):
++                result = None
++                if lane:
++                    stream, task, delta = pending[lane - 1]
++                    trial = task.result()
++                    parent.wait_stream(stream)
++                    if not trial[2]:
++                        # A unit-width chain only copies the saved point.
++                        result = (self.seed, 0, 0, 0)
++                    else:
++                        self.stats["speculative_chains"] += 1
++                        if can_reuse_trial(self.seed, delta):
++                            result = trial
++                            if torch.is_tensor(result[0]):
++                                result[0].record_stream(parent)
++                        else:
++                            self.stats["replayed_chains"] += 1
++                            self.stats["discarded_rhs"] += trial[1]
++                if result is None:
++                    result = self._chain(record, idx, plan["start"], dest, parent, self.seed)
++                self.seed, calls, count, cached = result
++                nfe["recompute_h"] += calls
++                solves["recompute_h"] += count
++                hits["recompute_h"] += cached
++        return dest
+--- /dev/null
++++ b/flow_imb_optimized/_segment_model.py
+@@ -0,0 +1,157 @@
++"""CPU predictor for a fixed GPU partition, checkpoint batch and stream policy.
++
++One replay interval per forward interval. Fit models separately for each
++layout, lane count and slot count. Use predictions to shortlist plans, then
++measure the complete solver with the actual memory and numerical checks.
++"""
++
++from dataclasses import dataclass
++from math import isfinite, sqrt
++from statistics import fmean
++
++from ._checkpoint_groups import build_checkpoint_groups
++from .memory_pipeline_scheduling import _integer
++
++
++def _fit(x, y):
++    """Least squares for y = a + d*x, constrained to a,d >= 0."""
++    mx, my = fmean(x), fmean(y)
++    variance = sum((v - mx) ** 2 for v in x)
++    if not variance:
++        raise ValueError("Need distinct checkpoint frequencies to fit forward time")
++    slope = max(0.0, sum((v - mx) * (w - my) for v, w in zip(x, y)) / variance)
++    if slope * mx > my:
++        return 0.0, sum(v * w for v, w in zip(x, y)) / sum(v * v for v in x)
++    return my - slope * mx, slope
++
++
++@dataclass(frozen=True)
++class SegmentModel:
++    batch: int
++    slots: int
++    overlap: bool
++    forward: tuple  # seconds per outer interval, exposed seconds per checkpoint interval
++    h: tuple  # fixed group cost, effective seconds per missing H
++    o: tuple  # fixed group cost, effective seconds per reverse interval
++
++    # H prior to any O replay often runs without stream contention.
++    initial_h: tuple = ()
++
++    def predict(self, k, steps):
++        """Score the real group geometry, including short chains and endpoint reuse.
++
++        H service includes exposed transfer and decode. O service includes
++        eta delivery. In flight groups hold a slot until O has finished.
++        """
++        k = _integer(k, 1, "k")
++        steps = _integer(steps, 1, "steps")
++        mesh = [*range(0, steps, k), steps]
++        groups = build_checkpoint_groups(mesh, self.batch)
++        window = self.slots if self.overlap else 1
++        ready, finished = 0.0, [0.0]
++        for group in groups:
++            missing = group["end"] - group["start"] - len(group["indices"])
++            intervals = group["reverse_right"] - group["reverse_left"]
++            free = finished[max(0, len(finished) - window)]
++            h = self.initial_h if group["first"] and self.initial_h else self.h
++            ready = max(ready, free) + h[0] + h[1] * missing
++            finished.append(max(ready, finished[-1]) + self.o[0] + self.o[1] * intervals)
++        chains = len(mesh) - 1
++        forward = self.forward[0] * steps + self.forward[1] * chains
++        return dict(
++            k=k,
++            steps=steps,
++            groups=len(groups),
++            checkpoints=len(mesh),
++            recompute_steps=steps - chains,
++            forward_s=forward,
++            reverse_s=finished[-1],
++            total_s=forward + finished[-1],
++        )
++
++    def stationary_points(self, steps):
++        """Continuous suggestions only. Partial groups and rounding use predict().
++
++        For homogeneous full groups X=max(H,O), Y=min(H,O), service time is
++        steps/(batch*k)*X + Y + H_first - H. The varying cost is
++        steps*(forward[1]+a_x/batch)/k + (d_y + d_first - d_h)*k. The stationary point
++        must be on its own branch. A serial schedule has no fill/drain term.
++        """
++        steps = _integer(steps, 1, "steps")
++        points = dict(h_limited=None, o_limited=None, crossover=None)
++        if not self.overlap or self.slots == 1:
++            return points
++        dh, do = self.batch * self.h[1], self.batch * self.o[1]
++        ah, ao = self.h[0] - dh, self.o[0]
++        if dh != do:
++            crossing = (ao - ah) / (dh - do)
++            if 1 <= crossing <= steps:
++                points["crossover"] = crossing
++        for label, ax, dx, ay, dy in (("h_limited", ah, dh, ao, do), ("o_limited", ao, do, ah, dh)):
++            scale = steps * (self.forward[1] + ax / self.batch)
++            slope = dy + self.batch * self.initial_h[1] - dh if self.initial_h else dy
++            if scale > 0 and slope > 0:
++                k = sqrt(scale / slope)
++                if 1 <= k <= steps and ax + dx * k >= ay + dy * k:
++                    points[label] = k
++        return points
++
++    def select(self, steps, candidates):
++        """Minimize modeled time on caller-supplied, memory-feasible K values."""
++        best = min(
++            (self.predict(k, steps) for k in candidates),
++            key=lambda row: (row["total_s"], row["k"]),
++            default=None,
++        )
++        if best is None:
++            raise ValueError("Need at least one feasible candidate")
++        return best
++
++
++def calibrate_segment_model(samples, *, batch, slots, overlap=True):
++    """Fit two or more strides for one fixed b, B, S and H lane count.
++
++    Each sample supplies k, steps, forward_s (total), h_s and o_s (mean
++    full-group service times). Optionally provide initial_h_s for every
++    K and use h_s only for subsequent full groups. Use elapsed producer span for parallel H
++    chains and the slowest O consumer. Exclude cross-group queue waits.
++    """
++    batch = _integer(batch, 1, "batch")
++    slots = _integer(slots, 1, "slots")
++    if not isinstance(overlap, bool):
++        raise ValueError("overlap must be boolean")
++    widths, frequencies, forward, h, o = [], [], [], [], []
++    cold = []
++    for row in samples:
++        k = _integer(row["k"], 1, "k")
++        steps = _integer(row["steps"], batch * k, "steps")
++        times = tuple(row[key] for key in ("forward_s", "h_s", "o_s"))
++        if (
++            any(isinstance(t, bool) or not isfinite(t) or t < 0 for t in times)
++            or not times[0]
++            or not times[2]
++        ):
++            raise ValueError("Need finite positive times (H may be zero)")
++        if "initial_h_s" in row:
++            t = row["initial_h_s"]
++            if isinstance(t, bool) or not isfinite(t) or t < 0:
++                raise ValueError("Invalid initial H time")
++            cold.append(t)
++        widths.append(batch * k)
++        frequencies.append(((steps + k - 1) // k) / steps)
++        forward.append(times[0] / steps)
++        h.append(times[1])
++        o.append(times[2])
++    if cold and len(cold) != len(widths):
++        raise ValueError("Provide initial_h_s for every sample or none")
++    if len(set(widths)) < 2:
++        raise ValueError("Need at least two distinct values of k")
++    return SegmentModel(
++        batch,
++        slots,
++        overlap,
++        _fit(frequencies, forward),
++        _fit([w - batch for w in widths], h),
++        _fit(widths, o),
++        _fit([w - batch for w in widths], cold) if cold else (),
++    )
+--- a/flow_imb_optimized/eta_calibration.py
++++ b/flow_imb_optimized/eta_calibration.py
+@@ -93,7 +93,7 @@
+     return uuids, runtime, _source_hash()
+ 
+ 
+-def _work_key(result, counts):
++def _work_key(result, counts, *, include_recompute=True):
+     """Keep the actual grid and work per site, excluding rank and layout metadata."""
+     import numpy as np
+ 
+@@ -108,8 +108,9 @@
+         if not np.isfinite(result[field]).all():
+             raise ValueError(f'Nonfinite {field} in eta calibration')
+     work = dict(grid=hashlib.sha256(grid.tobytes()).hexdigest(), steps=int(result['steps_evolved']),
+-                converged=bool(result['converged']), reason=result['flow_termination_reason'],
+-                recompute=int(result['nfe']['recompute_h']))
++                converged=bool(result['converged']), reason=result['flow_termination_reason'])
++    if include_recompute:
++        work['recompute'] = int(result['nfe']['recompute_h'])
+     for stage in ('forward', 'reverse'):
+         metrics = result[stage + '_eta_metrics']
+         per_rank = metrics['o_rhs_nfe_by_rank']
+@@ -121,7 +122,7 @@
+     return hashlib.sha256(json.dumps(work, sort_keys=True, allow_nan=False).encode()).hexdigest()
+ 
+ 
+-def make_eta_probe(n, model, settings, *, intervals=None, warmup_intervals=4):
++def make_eta_probe(n, model, settings, *, intervals=None, warmup_intervals=4, segment_observer=None):
+     """Build a callable measuring the original grid prefix for each partition.
+ 
+     Warm each layout once outside wall_s, or set warmup_intervals=0 to skip.
+@@ -150,7 +151,8 @@
+     if settings.get('forward_only') or settings.get('adaptive_scheduling'):
+         raise ValueError('Calibration requires a complete static forward and reverse solve')
+     stride = _positive(settings.get('ckpt_step'), 'ckpt_step')
+-    length = 2 * stride + 1 if intervals is None else _positive(intervals, 'intervals')
++    batch = _positive(settings.get('checkpoint_group_size', 1), 'checkpoint_group_size')
++    length = 2 * stride * batch + 1 if intervals is None else _positive(intervals, 'intervals')
+     points = (len(settings['dl_list']) if settings.get('dl_list') is not None
+               else _positive(settings.get('flow_grid_size', 10000), 'flow_grid_size'))
+     if settings.get('qmax') is not None:
+@@ -211,12 +213,16 @@
+         graph_fallbacks = fallbacks() - fallbacks_before
+         if min(retry_counts) < 0 or graph_fallbacks < 0:
+             raise RuntimeError('Calibration counters were reset during the measured solve')
++        extra = {}
++        if segment_observer is not None:
++            # K changes H reconstruction work, never the original ODE grid.
++            extra = segment_observer(result, counts)
+         return dict(wall_s=wall, forward_s=result['timing']['forward_joint_s'],
+                     reverse_s=result['timing']['backward_pipeline_s'], peak_bytes=peaks,
+                     allocated_bytes=allocated, free_bytes=free, initial_reserved_bytes=initial,
+                     retry_counts=retry_counts,
+                     graph_fallbacks=graph_fallbacks,
+-                    work_key=_work_key(result, counts))
++                    work_key=_work_key(result, counts), **extra)
+ 
+     def probe(counts):
+         """Return None for a CUDA OOM or the solver's reverse GPU capacity check."""
+--- a/flow_imb_optimized/eta_planner.py
++++ b/flow_imb_optimized/eta_planner.py
+@@ -313,6 +313,7 @@
+ 
+         if strategy in ("frontier", "race"):
+             stride = _integer(settings.get("ckpt_step"), 1, "ckpt_step")
++            batch = _integer(settings.get("checkpoint_group_size", 1), 1, "checkpoint_group_size")
+             if race:
+                 small = min(4, stride)
+                 length = min(2 * small + 1, intervals if intervals is not None else 2 * small + 1)
+@@ -326,7 +327,7 @@
+                 n,
+                 model,
+                 settings,
+-                intervals=intervals or max(2, slots) * stride,
++                intervals=intervals or max(2, slots) * stride * batch,
+                 warmup_intervals=0 if race else 1,
+             )
+         else:
+--- a/flow_imb_optimized/memory_pipeline_scheduling.py
++++ b/flow_imb_optimized/memory_pipeline_scheduling.py
+@@ -123,10 +123,17 @@
+         slots, prefetch_slots, ahead = static_buffer_settings(
+             schedule['segment_slots'], schedule.get('checkpoint_prefetch_slots', 4),
+             schedule.get('checkpoint_prefetch_ahead', 1))
++        batch = _integer(schedule.get('checkpoint_group_size', 1), 1, 'checkpoint_group_size')
++        lanes = _integer(schedule.get('recompute_lanes', 1), 1, 'recompute_lanes')
++        if lanes > batch:
++            raise ValueError('recompute_lanes cannot exceed checkpoint_group_size')
+         if set(schedule) - {'operator_counts', 'ckpt_step', 'segment_slots', 'h_recompute_policy',
++                            'checkpoint_group_size', 'recompute_lanes',
+                             'checkpoint_prefetch_slots', 'checkpoint_prefetch_ahead'}:
+             raise ValueError('Unknown static schedule setting')
+         policy = schedule.get('h_recompute_policy', 'current')
++        if batch > 1 and policy != 'current':
++            raise ValueError('Grouped ETA replay requires the current H owner')
+         HRecomputeSchedule(counts, policy)
+         samples = tuple(map(float, candidate['seconds']))
+         peaks = tuple(_integer(value, 1, 'GPU peak bytes') for value in candidate['gpu_peak_bytes'])
+@@ -140,8 +147,10 @@
+         params = dict(operator_counts=counts, ckpt_step=stride, segment_slots=slots,
+                       max_segment_slots=slots, checkpoint_prefetch_slots=prefetch_slots,
+                       checkpoint_prefetch_ahead=ahead, h_recompute_policy=policy)
++        if batch > 1 or 'checkpoint_group_size' in schedule or 'recompute_lanes' in schedule:
++            params.update(checkpoint_group_size=batch, recompute_lanes=lanes)
+         key = (median(samples), max(peak / cap for peak, cap in zip(peaks, budget)),
+-               host_peak, slots, stride, counts, policy, prefetch_slots, ahead)
++               host_peak, slots, stride, counts, policy, prefetch_slots, ahead, batch, lanes)
+         ranked.append((key, params))
+     if not ranked:
+         raise ValueError('No measured schedule fits the memory budgets')
+--- a/flow_imb_optimized/pipeline.py
++++ b/flow_imb_optimized/pipeline.py
+@@ -238,6 +238,8 @@
+     # 两类缓冲分别限额：checkpoint_prefetch_slots 管编码检查点，segment_slots 管稠密 H 轨迹。
+     # 在开始积分前选择分片、在途段数和预取距离；反向不重新分配。
+     checkpoint_prefetch_slots=4,
++    checkpoint_group_size=1,
++    recompute_lanes=1,
+     segment_slots=None,
+     max_segment_slots=8,
+     operator_counts=None,
+@@ -379,6 +381,9 @@
+     稠密轨迹可在各 GPU 上排队。只有所有消费者都完成某个分段后，才归还
+     该分段占用的额度。
+     operator_counts 按 GPU 顺序指定正反向共用的固定算符分片，默认均分。
++    checkpoint_group_size 表示每个反向段合并的连续检查点区间上限。
++    每个预取槽暂存一组，recompute_lanes 控制组内 H 重算的最大并发链数。
++    两者默认为一。多区间分组仅用于共享反向 η 的静态重放。
+     segment_slots 固定在途反向分段数（默认二）；checkpoint_prefetch_ahead
+     固定紧凑检查点预取距离（默认一）。adaptive_scheduling 仅用于兼容旧调用。
+     h_recompute_policy='current' 由第一张卡固定生产 H；'fixed_low' 和
+@@ -409,7 +414,7 @@
+     """
+     from .h_recompute_schedule import HRecomputeSchedule
+     from .memory_pipeline_devices import detect_gpu_link_topology
+-    from .memory_pipeline_scheduling import static_buffer_settings, static_operator_counts
++    from .memory_pipeline_scheduling import _integer, static_buffer_settings, static_operator_counts
+     from .checkpoint_compression import (
+         CompressionOptions, CheckpointWriter, decode_checkpoint, tensor_bytes,
+     )
+@@ -580,6 +585,13 @@
+                          'default optimization switches, fixed current H owner and check_backward_h=False')
+     if reverse_max_step is not None and (not np.isfinite(reverse_max_step) or reverse_max_step <= 0):
+         raise ValueError('reverse_max_step must be finite and positive')
++    checkpoint_group_size = _integer(checkpoint_group_size, 1, 'checkpoint_group_size')
++    recompute_lanes = _integer(recompute_lanes, 1, 'recompute_lanes')
++    if recompute_lanes > checkpoint_group_size:
++        raise ValueError('recompute_lanes cannot exceed checkpoint_group_size')
++    grouped = checkpoint_group_size > 1
++    if grouped and not reverse_eta_broadcast:
++        raise ValueError('Grouped checkpoint replay requires reverse_eta_broadcast')
+     segment_slots, checkpoint_prefetch_slots, checkpoint_prefetch_ahead = static_buffer_settings(
+         2 if segment_slots is None else segment_slots, checkpoint_prefetch_slots,
+         checkpoint_prefetch_ahead)
+@@ -673,7 +685,10 @@
+                       for k in range(len(grid) - 1)]
+     replay_safe_step = max(1, len(plan_intervals))
+     if reverse_max_step is None:
+-        replay_safe_step = max(1, min(len(plan_intervals), replay_max_points - 1))
++        # Grouped replay holds B neighboring checkpoint intervals in the same
++        # dense buffer, plus a terminal anchor on the first reverse group.
++        safe = (replay_max_points - 1) // checkpoint_group_size
++        replay_safe_step = max(1, min(len(plan_intervals), safe))
+     elif plan_intervals:
+         # Check candidate checkpoint widths at the actual schedule boundaries
+         # (0, m, 2m, ...), including the shortened final segment.  Checking
+@@ -683,7 +698,8 @@
+         for candidate in range(1, len(plan_intervals) + 1):
+             feasible = True
+             for start in range(0, len(plan_intervals), candidate):
+-                points = 1 + sum(plan_intervals[start:start + candidate])
++                # Early convergence can end a group at any saved boundary.
++                points = 1 + sum(plan_intervals[start:start + candidate * checkpoint_group_size])
+                 if points > replay_max_points:
+                     feasible = False
+                     break
+@@ -1156,20 +1172,15 @@
+         checkpoint_mesh.append(len(replay_grid) - 1)
+     # 从最后一个检查点区间向前排段。非首段不重复提供右端检查点：上一段已用过它。
+     # 每段还负责从自身左检查点出发的反向区间，避免跨段边界漏掉一步。
+-    segment_plans = []
+-    for checkpoint_idx in range(len(checkpoints) - 2, -1, -1):
+-        start = checkpoint_mesh[checkpoints[checkpoint_idx].step]
+-        end = checkpoint_mesh[checkpoints[checkpoint_idx + 1].step]
+-        first = checkpoint_idx == len(checkpoints) - 2
+-        reverse_left = max(0, start - 1)
+-        reverse_right = end if first else end - 1
+-        # H0 is not a right anchor. A final zero-work segment is needed only
+-        # to finish an explicitly requested deferred H endpoint diagnostic.
+-        if reverse_right == reverse_left and not check_backward_h:
+-            continue
+-        segment_plans.append(dict(checkpoint_idx=checkpoint_idx, start=start, end=end,
+-                                  reverse_left=reverse_left, reverse_right=reverse_right,
+-                                  first=first, points=end - start + int(first)))
++    from ._checkpoint_groups import build_checkpoint_groups
++    segment_plans = build_checkpoint_groups(
++        [checkpoint_mesh[c.step] for c in checkpoints], checkpoint_group_size,
++        check_backward_h=check_backward_h)
++    if grouped:
++        from ._group_replay import AnchorBatch, GroupReplay
++        batches = [AnchorBatch(tuple(checkpoints[i] for i in plan['indices'])) for plan in segment_plans]
++    else:
++        batches = [checkpoints[plan['checkpoint_idx']] for plan in segment_plans]
+     segments = [plan['checkpoint_idx'] for plan in segment_plans]
+     max_segment_points = max((plan['points'] for plan in segment_plans), default=0)
+     if max_segment_points > replay_max_points:
+@@ -1178,7 +1189,7 @@
+             f'replay_max_points={replay_max_points}. Reduce ckpt_step or refine dl_list; '
+             'increase replay_max_points only if GPU memory allows.')
+     per_h = (n**2 + n**4) * 4
+-    max_checkpoint_bytes = max((c.nbytes for c in checkpoints), default=per_h)
++    max_checkpoint_bytes = max((c.nbytes for c in (batches if grouped else checkpoints)), default=per_h)
+     # A conservative per-slot estimate includes one encoded host payload, one
+     # encoded device payload, and the source/destination replay trajectories.
+     # It is used only to check the frozen schedule; actual allocations are measured in
+@@ -1329,7 +1340,7 @@
+         # payloads; the full checkpoint collection remains pageable on CPU.
+         stage_started = time.perf_counter()
+         slot.update(host=None, gpu=None)
+-        checkpoint = checkpoints[segments[pos]]
++        checkpoint = batches[pos]
+         host = checkpoint.with_tensors(
+             torch.empty(t.shape, dtype=t.dtype, device='cpu', pin_memory=True)
+             for t in checkpoint.tensors)
+@@ -1409,6 +1420,12 @@
+     # prefetch → producer（解码/重算 H）→ 本卡 O；transfer → 远端 operator → completion。
+     # 共享阶段 η 时，多槽允许下一段 H 与当前段 O 分流执行，算符始终按 FIFO 推进。
+     # 函数作用：逆序解码检查点、重算未保存 H、发布轨迹段并提交本卡反向算符工作。
++    group_runner = None
++    if grouped and segment_plans:
++        group_runner = GroupReplay(min(recompute_lanes, len(segment_plans[0]['indices'])),
++            device_h, _make_interval_solver, interval_options, _h_rhs, reverse_masks[0], stop,
++            decode_checkpoint, replay_grid, [checkpoint_mesh[c.step] for c in checkpoints])
++
+     def _producer():
+         h_seed_dt = None
+         try:
+@@ -1433,8 +1450,8 @@
+                             telemetry['producer_credit_wait_s'] += credit_elapsed
+                     producer_started = time.perf_counter()
+                     start = checkpoints[checkpoint_idx].step
+-                    end = checkpoints[checkpoint_idx + 1].step
+                     plan = segment_plans[pos]
++                    end = checkpoints[plan['indices'][0] + 1].step
+                     replay_times = replay_grid[plan['reverse_left']:plan['reverse_right'] + 1]
+                     recompute_started = time.perf_counter()
+                     prefetch_wait_s = 0.0
+@@ -1450,16 +1467,17 @@
+                             stream_h.wait_event(slot['ready'])
+                             checkpoint_on_compute = torch.cuda.Event(enable_timing=True)
+                             checkpoint_on_compute.record(stream_h)
+-                            h2, h4 = decode_checkpoint(slot['gpu'])
++                            encoded = slot['gpu']
+                         else:
+                             begin, ready = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                             begin.record(stream_h)
+-                            checkpoint = checkpoints[checkpoint_idx]
++                            checkpoint = batches[pos]
+                             encoded = checkpoint.with_tensors(t.to(producer_device) for t in checkpoint.tensors)
+                             ready.record(stream_h)
+                             checkpoint_on_compute = ready
+                             h2d_events.append((begin, ready))
+                             transfer_stats['h2d_bytes'] += checkpoint.nbytes
++                        if not grouped:
+                             h2, h4 = decode_checkpoint(encoded)
+                             del encoded
+                         begin = torch.cuda.Event(enable_timing=True)
+@@ -1476,30 +1494,37 @@
+                                 previous_first_steps.pop(seed_key, None)
+                             else:
+                                 previous_first_steps[seed_key] = h_seed_dt
+-                        # 各段按反向顺序消费，但段内 H 从已保存的左检查点正向重算。
+-                        # 只补齐中间 H；已保存的检查点端点无需再次积分得到。
+-                        # Allocate final segment storage once. A list followed by
+-                        # stack retains a second complete trajectory at this peak.
+-                        if optimization_settings.preallocate_replay:
+-                            segment_h = tuple(value.new_empty((plan['points'], *value.shape))
+-                                              for value in (h2, h4))
+-                            segment_h[0][0].copy_(h2)
+-                            segment_h[1][0].copy_(h4)
++                        if grouped:
++                            # Decode each chain on its own stream. A common
++                            # terminal event protects all slices and the slot.
++                            segment_h = group_runner.run(plan, encoded, stream_h, nfe, solves,
++                                                         derivative_cache_hits)
++                            del encoded
+                         else:
+-                            history2, history4 = [h2], [h4]
+-                        # Stop BEFORE the next saved checkpoint: it has already
+-                        # been used as a right anchor by the preceding block.
+-                        for mesh in range(plan['start'], plan['end'] - 1):
+-                            h2, h4 = _solve(_recompute_rhs, (h2, h4),
+-                                           replay_grid[mesh + 1] - replay_grid[mesh],
+-                                           'recompute_h')
+-                            point = mesh + 1 - plan['start']
++                            # 各段按反向顺序消费，但段内 H 从已保存的左检查点正向重算。
++                            # 只补齐中间 H；已保存的检查点端点无需再次积分得到。
++                            # Allocate final segment storage once. A list followed by
++                            # stack retains a second complete trajectory at this peak.
+                             if optimization_settings.preallocate_replay:
+-                                segment_h[0][point].copy_(h2)
+-                                segment_h[1][point].copy_(h4)
++                                segment_h = tuple(value.new_empty((plan['points'], *value.shape))
++                                                  for value in (h2, h4))
++                                segment_h[0][0].copy_(h2)
++                                segment_h[1][0].copy_(h4)
+                             else:
+-                                history2.append(h2)
+-                                history4.append(h4)
++                                history2, history4 = [h2], [h4]
++                            # Stop BEFORE the next saved checkpoint: it has already
++                            # been used as a right anchor by the preceding block.
++                            for mesh in range(plan['start'], plan['end'] - 1):
++                                h2, h4 = _solve(_recompute_rhs, (h2, h4),
++                                               replay_grid[mesh + 1] - replay_grid[mesh],
++                                               'recompute_h')
++                                point = mesh + 1 - plan['start']
++                                if optimization_settings.preallocate_replay:
++                                    segment_h[0][point].copy_(h2)
++                                    segment_h[1][point].copy_(h4)
++                                else:
++                                    history2.append(h2)
++                                    history4.append(h4)
+                         if plan['first']:
+                             # Final H is already live after physical evolution.
+                             # Reuse it directly; no final-checkpoint H2D or solve.
+@@ -1514,7 +1539,8 @@
+                         if not optimization_settings.preallocate_replay:
+                             segment_h = (torch.stack(history2), torch.stack(history4))
+                             del history2, history4
+-                        del h2, h4
++                        if not grouped:
++                            del h2, h4
+                         previous_derivatives.pop(('recompute_h', str(producer_device)), None)
+                         if detached_h and seed_key in previous_first_steps:
+                             h_seed_dt = float(previous_first_steps[seed_key])
+@@ -1543,13 +1569,14 @@
+                         'reverse_start_l': float(replay_times[-1]),
+                         'reverse_end_l': float(replay_times[0]),
+                         'reverse_intervals': len(replay_times) - 1,
+-                        'recompute_intervals': max(0, plan['end'] - plan['start'] - 1),
++                        'recompute_intervals': plan['end'] - plan['start'] - len(plan['indices']),
++                        'checkpoint_count': len(plan['indices']),
+                         'recompute_nfe': int(nfe['recompute_h'] - recompute_nfe_before),
+                         'reused_checkpoint_anchor': int(start) if start else None,
+                         'recompute_submit_wall_s': float(h_submitted - recompute_started),
+                         'producer_credit_wait_s': float(credit_elapsed),
+                         'producer_scheduling_wait_s': 0.0,
+-                        'checkpoint_bytes': int(checkpoints[checkpoint_idx].nbytes),
++                        'checkpoint_bytes': int(batches[pos].nbytes),
+                         'checkpoint_prefetch_host_wait_s': float(prefetch_wait_s),
+                         'checkpoint_ready_before_recompute': checkpoint_ready,
+                         'producer_started_s': producer_started - reverse_started,
+@@ -1580,6 +1607,8 @@
+         except Exception as exc:
+             _publish(('error', exc))
+         finally:
++            if group_runner is not None:
++                group_runner.close()
+             # In particular, never release pinned buffers with outstanding DMA.
+             for stream in (copy_h, send_h, *h_streams, *h_copy_streams, *h_send_streams, *copy_streams):
+                 stream.synchronize()
+@@ -2307,6 +2336,9 @@
+         'segment_trajectory_max_bytes': max_segment_points * per_h,
+         'replay_max_points': replay_max_points,
+         'replay_steps': sum(replay_counts),
++        'checkpoint_group_size': checkpoint_group_size,
++        'recompute_lanes': recompute_lanes,
++        'group_metrics': dict(group_runner.stats) if group_runner is not None else {},
+         'h_recompute_steps': solves['recompute_h'],
+         'h_recompute_steps_saved': sum(replay_counts) - solves['recompute_h'],
+         'reverse_compute_policy': ('shared_stage_eta_static_operator_replay' if reverse_eta_broadcast else
+@@ -2326,6 +2358,8 @@
+         'segment_slots_max': segment_slots,
+         'adaptive_scheduling': False,
+         'static_schedule': dict(operator_counts=list(operator_counts), ckpt_step=ckpt_step,
++            **(dict(checkpoint_group_size=checkpoint_group_size, recompute_lanes=recompute_lanes)
++               if grouped else {}),
+             segment_slots=segment_slots, checkpoint_prefetch_slots=checkpoint_slot_count,
+             checkpoint_prefetch_ahead=checkpoint_prefetch_ahead, h_recompute_policy=h_recompute_policy),
+         'adaptive_window': int(adaptive_window),
+@@ -2551,6 +2585,9 @@
+         retry_kwargs['forward_executor'] = 'thread'
+     if retry_kwargs.get('reverse_eta_broadcast'):
+         retry_kwargs['reverse_eta_broadcast'] = False
++        # The generic joint solver rebuilds each interval individually.
++        retry_kwargs.pop('checkpoint_group_size', None)
++        retry_kwargs.pop('recompute_lanes', None)
+     print("[memory joint] nonfinite operator detected; restarting with "
+           "ode_error_control='joint'", flush=True)
+     result = _flow_imb_memory_pipeline_impl(*args, **retry_kwargs)
+--- /dev/null
++++ b/flow_imb_optimized/segment_planner.py
+@@ -0,0 +1,297 @@
++"""Static ETA segment planning with equal-work GPU probes and host bounds."""
++
++from dataclasses import dataclass
++from statistics import median
++from time import perf_counter
++
++from ._eta_trials import EtaTrial, _sample, _merge, usable_bytes
++from ._segment_model import calibrate_segment_model as calibrate_segment_model
++from .memory_pipeline_scheduling import _integer, static_operator_counts
++
++
++@dataclass(frozen=True)
++class SegmentTrial:
++    case: tuple
++    timing: EtaTrial
++    archive_and_staging_bytes: int
++    checkpoint_cpu_bytes: int
++    pinned_staging_bytes: int
++
++    @property
++    def median_s(self):
++        return median(self.timing.wall_s)
++
++
++@dataclass(frozen=True)
++class SegmentPlan:
++    pipeline_kwargs: dict
++    trials: tuple
++    excluded: tuple
++    calibration_s: float
++    intervals: int
++    observations: tuple
++
++
++def _shape(case):
++    k, batch, slots, lanes = case
++    result = tuple(
++        _integer(v, 1, label)
++        for v, label in zip(
++            (k, batch, slots, lanes),
++            ("ckpt_step", "checkpoint_group_size", "segment_slots", "recompute_lanes"),
++        )
++    )
++    if result[3] > result[1]:
++        raise ValueError("recompute_lanes cannot exceed checkpoint_group_size")
++    return result
++
++
++def _kwargs(case, counts):
++    k, b, s, p = case
++    return dict(
++        ckpt_step=k,
++        checkpoint_group_size=b,
++        segment_slots=s,
++        max_segment_slots=s,
++        recompute_lanes=p,
++        operator_counts=counts,
++        adaptive_checkpoint=False,
++    )
++
++
++def _reference_observer():
++    """Compare the same external grid and O solves while allowing different H rebuild counts."""
++    from .eta_calibration import _work_key
++    import numpy as np
++
++    reference = {}
++
++    def observe(result, counts):
++        fields = ("H0_diag", "Hint", "LIOM Interactions", "Density", "Imbalance")
++        arrays = {name: np.asarray(result[name]) for name in fields}
++        sites = np.concatenate(result["operator_site_ids"])
++        if not np.array_equal(sites, np.arange(sum(counts))):
++            raise ValueError("Operator sites changed during calibration")
++        if not reference:
++            reference.update({name: value.copy() for name, value in arrays.items()})
++        correct = all(
++            v.shape == reference[k].shape
++            and v.dtype == reference[k].dtype
++            and (
++                np.allclose(v, reference[k], atol=1e-6, rtol=0)
++                if k in ("Density", "Imbalance")
++                else np.array_equal(v, reference[k])
++            )
++            for k, v in arrays.items()
++        )
++        if result["h_recompute_steps"] != result["replay_steps"] - len(result["checkpoint_steps"]) + 1:
++            raise RuntimeError("Checkpoint replay changed the expected number of interior solves")
++        return dict(
++            grid_key=_work_key(result, counts, include_recompute=False),
++            correct=bool(correct),
++            max_abs_error={
++                k: float(np.max(np.abs(v - reference[k]), initial=0.0))
++                for k, v in arrays.items()
++                if v.shape == reference[k].shape
++            },
++            steps=int(result["steps_evolved"]),
++            recomputed=int(result["h_recompute_steps"]),
++            segments=len(result["reverse_segment_records"]),
++            group_metrics=result["group_metrics"],
++            h_gpu_s=result["timing"]["h_recompute_gpu_s"],
++            checkpoint_cpu_bytes=result["checkpoint_cpu_bytes"],
++            pinned_staging_bytes=result["pinned_staging_bytes"],
++        )
++
++    return observe
++
++
++def plan_eta_segments(
++    n,
++    model,
++    settings,
++    *,
++    total_steps,
++    gpu_memory_budget_bytes,
++    checkpoint_memory_budget_bytes,
++    schedules=None,
++    intervals=None,
++    repeats=1,
++    probe=None,
++    memory_policy="reserved",
++    headroom_fraction=0.01,
++    max_alloc_retries=0,
++    min_gain=0.01,
++    archive_bytes_per_checkpoint=None,
++    on_sample=None,
++):
++    """Fit a static schedule to a common prefix for one fixed operator partition.
++
++    schedules consists of (checkpoint stride, chains per segment, in-flight
++    segments, simultaneous H streams). The optional probe(case) supplies
++    make_eta_probe telemetry, grid_key without H reconstruction, correct,
++    checkpoint_cpu_bytes and pinned_staging_bytes. The supplied total_steps
++    controls the archive estimate, independently of the measured prefix.
++    When extrapolating compressed sizes the caller must supply a suitable
++    upper bound. The default charges dense FP32 H per saved point.
++
++    The optional on_sample(case,stage,row) observer runs after synchronization
++    and outside the solver timing. Treat its measurement argument as read-only.
++    This is opt-in calibration. Save pipeline_kwargs to reuse a verified plan.
++    """
++    start = perf_counter()
++    n = _integer(n, 1, "n")
++    total = _integer(total_steps, 1, "total_steps")
++    repeats = _integer(repeats, 1, "repeats")
++    budget = _integer(checkpoint_memory_budget_bytes, 1, "checkpoint_memory_budget_bytes")
++    caps = tuple(_integer(v, 1, "gpu budget") for v in gpu_memory_budget_bytes)
++    if not 1 <= len(caps) <= n:
++        raise ValueError("One memory budget per active GPU is required")
++    counts = static_operator_counts(n, len(caps), settings.get("operator_counts"))
++    if settings.get("gpu_ids") is not None or probe is None:
++        from .eta_calibration import _gpu_ids
++
++        if len(_gpu_ids(settings)) != len(caps):
++            raise ValueError("GPU count and budgets must match")
++    if memory_policy not in ("reserved", "working_set"):
++        raise ValueError("Unknown segment memory policy")
++    for v in (headroom_fraction, min_gain):
++        if isinstance(v, bool) or not 0 <= v < 1:
++            raise ValueError("min_gain and headroom_fraction must be in [0,1)")
++    max_alloc_retries = _integer(max_alloc_retries, 0, "max_alloc_retries")
++    k0 = settings.get("ckpt_step")
++    s0 = settings.get("segment_slots")
++    base = _shape(
++        (
++            40 if k0 is None else k0,
++            settings.get("checkpoint_group_size", 1),
++            2 if s0 is None else s0,
++            settings.get("recompute_lanes", 1),
++        )
++    )
++    if schedules is None:
++        # Hold target segment length fixed for the merged candidates.
++        k, b, s, lanes = base
++        schedules = [base]
++        for div in (2, 4):
++            shorter = max(1, k * b // div)
++            schedules.extend([(shorter, 1, s, 1), (shorter, div, s, 1), (shorter, div, s, div)])
++    cases = tuple(dict.fromkeys(_shape(c) for c in schedules))
++    if not cases:
++        raise ValueError("No segment candidates")
++    dense = 4 * (n**2 + n**4)
++    archive = (
++        dense
++        if archive_bytes_per_checkpoint is None
++        else _integer(archive_bytes_per_checkpoint, 1, "archive_bytes_per_checkpoint")
++    )
++    prefetch = _integer(settings.get("checkpoint_prefetch_slots", 4), 2, "checkpoint_prefetch_slots")
++    if not settings.get("prefetch", True):
++        prefetch = 0
++    max_points = _integer(settings.get("replay_max_points", 1024), 2, "replay_max_points")
++    estimates = {}
++    excluded = []
++    for case in cases:
++        k, b, s, p = case
++        chains = (total + k - 1) // k
++        estimates[case] = (chains + 1) * archive + min(chains, prefetch * b) * dense
++        if estimates[case] > budget:
++            excluded.append((case, "host"))
++        elif min(k * b, total) + 1 > max_points:
++            excluded.append((case, "points"))
++    rejected = {x[0] for x in excluded}
++    order = [c for c in cases if c not in rejected]
++    if not order:
++        raise ValueError(f"No feasible segment schedules: {excluded}")
++    length = (
++        max(k * b * max(2, s) for k, b, s, p in order)
++        if intervals is None
++        else _integer(intervals, 1, "intervals")
++    )
++    length = min(total, length)
++    if probe is None:
++        from .eta_calibration import make_eta_probe
++
++        observer = _reference_observer()
++        probes = {
++            case: make_eta_probe(
++                n,
++                model,
++                dict(settings, **_kwargs(case, counts)),
++                intervals=length,
++                warmup_intervals=1,
++                segment_observer=observer,
++            )
++            for case in order
++        }
++
++        def probe(case):
++            return probes[case](counts)
++
++    samples = {case: [] for case in order}
++    observations = []
++    grid = None
++    keys = {}
++    for stage in range(repeats):
++        for case in order if stage % 2 == 0 else reversed(order):
++            if case not in samples:
++                continue
++            row = probe(case)
++            if on_sample is not None:
++                on_sample(case, stage, row)
++            reason = None
++            if row is None:
++                reason = "oom"
++            else:
++                key = row["grid_key"]
++                if not isinstance(key, str) or not key.strip() or (grid is not None and key != grid):
++                    raise ValueError("Different grid or operator work across segment schedules")
++                grid = key
++                if (
++                    not isinstance(row["work_key"], str)
++                    or not row["work_key"].strip()
++                    or keys.setdefault(case[0], row["work_key"]) != row["work_key"]
++                ):
++                    raise ValueError("Different numerical work at the same checkpoint stride")
++                t = _sample(counts, row, memory_policy)
++                cpu = _integer(row["checkpoint_cpu_bytes"], 0, "checkpoint_cpu_bytes")
++                pinned = _integer(row["pinned_staging_bytes"], 0, "pinned_staging_bytes")
++                live = memory_policy == "working_set"
++                if row["correct"] is not True:
++                    reason = "output"
++                elif cpu + pinned > budget:
++                    reason = "host"
++                elif any(x > y for x, y in zip(t.allocated if live else t.peaks, caps)):
++                    reason = "memory"
++                elif live and any(
++                    x > y for x, y in zip(t.additional_reserved, usable_bytes(t.free, headroom_fraction))
++                ):
++                    reason = "headroom"
++                elif live and max(t.retries) > max_alloc_retries:
++                    reason = "allocator_retry"
++                else:
++                    samples[case].append((t, cpu, pinned))
++            observations.append(dict(case=case, stage=stage, reason=reason, sample=row))
++            if reason:
++                excluded.append((case, reason))
++                del samples[case]
++    trials = []
++    for case, rows in samples.items():
++        timings, cpu, pinned = zip(*rows)
++        trials.append(SegmentTrial(case, _merge(timings), estimates[case], max(cpu), max(pinned)))
++    if not trials:
++        raise ValueError(f"No measured schedule fits segment constraints: {excluded}")
++    trials.sort(key=lambda t: (t.median_s, max(t.timing.peaks), t.archive_and_staging_bytes, t.case))
++    winner = trials[0]
++    for t in trials:
++        if t.case == base and winner.median_s >= (1 - min_gain) * t.median_s:
++            winner = t
++            break
++    return SegmentPlan(
++        _kwargs(winner.case, counts),
++        tuple(trials),
++        tuple(excluded),
++        perf_counter() - start,
++        length,
++        tuple(observations),
++    )
+--- /dev/null
++++ b/flow_imb_optimized/tests/test_checkpoint_groups.py
+@@ -0,0 +1,103 @@
++"""Exhaustive CPU checks for replay indices and saved-anchor reuse."""
++
++import unittest
++from itertools import combinations
++
++from flow_imb_optimized._checkpoint_groups import build_checkpoint_groups
++
++
++def legacy(mesh, check):
++    """Original one-checkpoint-at-a-time schedule, prior to grouping."""
++    result = []
++    for i in range(len(mesh) - 2, -1, -1):
++        start, end = mesh[i], mesh[i + 1]
++        first = i == len(mesh) - 2
++        lo, hi = max(0, start - 1), end if first else end - 1
++        if hi != lo or check:
++            result.append(dict(checkpoint_idx=i, start=start, end=end, reverse_left=lo,
++                               reverse_right=hi, first=first, points=end - start + int(first)))
++    return result
++
++
++class CheckpointGroupTests(unittest.TestCase):
++    def test_initial_anchor_only(self):
++        for check in (True, False):
++            self.assertEqual(build_checkpoint_groups([0], 4, check_backward_h=check), [])
++
++    def test_ragged_mesh_is_grouped_from_the_end(self):
++        mesh = [0, 3, 7, 12, 18, 19]
++        plans = build_checkpoint_groups(mesh, 2)
++        self.assertEqual([p["indices"] for p in plans], [(4, 3), (2, 1), (0,)])
++        self.assertEqual([p["points"] for p in plans], [8, 9, 3])
++        self.assertEqual([(p["reverse_left"], p["reverse_right"]) for p in plans],
++                         [(11, 19), (2, 11), (0, 2)])
++        self.assertEqual(build_checkpoint_groups(mesh, 10**8)[0]["points"], 20)
++
++    def test_zero_work_tail_only_for_endpoint_check(self):
++        mesh = [0, 1, 4, 7]
++        self.assertEqual(len(build_checkpoint_groups(mesh, 2)), 1)
++        tail = build_checkpoint_groups(mesh, 2, check_backward_h=True)[-1]
++        self.assertEqual((tail["indices"], tail["points"]), ((0,), 1))
++        self.assertEqual((tail["reverse_left"], tail["reverse_right"]), (0, 0))
++        self.assertEqual(build_checkpoint_groups([0, 1], 1)[0]["points"], 2)
++
++    def test_all_partitions_and_group_widths(self):
++        for m in range(1, 10):
++            for count in range(1, m + 1):
++                for cuts in combinations(range(1, m), count - 1):
++                    mesh = (0, *cuts, m)
++                    for check in (False, True):
++                        for width in range(1, count + 2):
++                            plans = build_checkpoint_groups(mesh, width, check_backward_h=check)
++                            if width == 1:
++                                self.assertEqual(
++                                    [{k: v for k, v in p.items() if k != "indices"} for p in plans],
++                                    legacy(mesh, check),
++                                )
++                            anchors, rebuilt = [], []
++                            indices = list(range(count - 1, -1, -1))
++                            for pos, plan in enumerate(plans):
++                                batch = tuple(indices[:width])
++                                del indices[:width]
++                                self.assertEqual(plan["indices"], batch)
++                                self.assertEqual(plan["checkpoint_idx"], batch[-1])
++                                self.assertEqual(plan["start"], mesh[batch[-1]])
++                                self.assertEqual(plan["end"], mesh[batch[0] + 1])
++                                self.assertIs(plan["first"], pos == 0)
++                                # Rebuild H storage from independent chains, then index it
++                                # with the exact offsets used by the inverse eta dispatcher.
++                                points = []
++                                for i in reversed(batch):
++                                    points.append(mesh[i])
++                                    inner = range(mesh[i] + 1, mesh[i + 1])
++                                    points.extend(inner)
++                                    rebuilt.extend(inner)
++                                if pos == 0:
++                                    points.append(m)
++                                self.assertEqual(len(points), plan["points"])
++                                for j in range(plan["reverse_right"], plan["reverse_left"], -1):
++                                    offset = j - plan["start"]
++                                    self.assertTrue(0 <= offset < len(points))
++                                    anchors.append(points[offset])
++                            if indices:
++                                self.assertFalse(check)
++                                self.assertEqual(indices, [0])
++                                self.assertEqual(mesh[1], 1)
++                            self.assertEqual(anchors, list(range(m, 0, -1)))
++                            self.assertEqual(sorted(rebuilt), sorted(set(range(m + 1)) - set(mesh)))
++                            self.assertEqual(len(rebuilt), m - count)
++
++    def test_invalid_inputs(self):
++        for mesh in (None, 0, [], [1], [0, 2, 1], [0, 0], [0, -1], [0, True], [0, 1.0],
++                     "01", b"\x00\x01", {0, 1}, {0: 1}):
++            with self.subTest(mesh=mesh), self.assertRaises(ValueError):
++                build_checkpoint_groups(mesh, 1)
++        for size in (0, -1, False, True, 1.5, "1", None):
++            with self.subTest(size=size), self.assertRaises(ValueError):
++                build_checkpoint_groups([0, 1], size)
++        with self.assertRaises(ValueError):
++            build_checkpoint_groups([0], 1, check_backward_h=1)
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- a/flow_imb_optimized/tests/test_eta_race.py
++++ b/flow_imb_optimized/tests/test_eta_race.py
+@@ -245,6 +245,22 @@
+             )
+             self.assertEqual([c.kwargs["intervals"] for c in create.call_args_list], [9, 90])
+ 
++    def test_full_verification_covers_grouped_resident_slots(self):
++        from unittest.mock import patch
++
++        with patch(
++            "flow_imb_optimized.eta_calibration.make_eta_probe", return_value=self.sample
++        ) as create:
++            plan_eta_schedule(
++                8,
++                {},
++                dict(gpu_ids=[0, 1], ckpt_step=10, segment_slots=3, checkpoint_group_size=4),
++                strategy="frontier",
++                gpu_memory_budget_bytes=self.caps,
++                memory_policy="working_set",
++            )
++            self.assertEqual(create.call_args.kwargs["intervals"], 120)
++
+     def test_invalid_custom_probe_configuration(self):
+         for options in (
+             dict(screen_probe=None),
+--- /dev/null
++++ b/flow_imb_optimized/tests/test_group_replay.py
+@@ -0,0 +1,183 @@
++"""Exercise grouped H replay with real CPU tensors and simulated CUDA streams."""
++
++import threading
++import unittest
++from contextlib import ExitStack, nullcontext
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import torch
++
++from flow_imb_optimized import _group_replay as replay
++from flow_imb_optimized._checkpoint_groups import build_checkpoint_groups
++from flow_imb_optimized.checkpoint_compression import Checkpoint, decode_checkpoint
++
++
++def _anchor(step):
++    h2 = torch.full((1, 1), float(step * 10))
++    h4 = torch.full((1, 1, 1, 1), float(step * 10 + 100))
++    return Checkpoint(step, 1, "dense", (h2, h4))
++
++
++class AnchorBatchTests(unittest.TestCase):
++    def test_mixed_formats_keep_boundaries_and_metadata(self):
++        dense = _anchor(3)
++        sparse = Checkpoint(0, 1, "coo", (torch.ones(1, 1), torch.tensor([0]), torch.tensor([3.])),
++                            max_abs_error=1e-8)
++        batch = replay.AnchorBatch((dense, sparse))
++        self.assertEqual(batch.nbytes, dense.nbytes + sparse.nbytes)
++        self.assertEqual(len(batch.tensors), 5)
++        copied = batch.with_tensors(t.clone() for t in batch.tensors)
++        self.assertEqual([(r.step, r.kind, len(r.tensors)) for r in copied.records],
++                         [(3, "dense", 2), (0, "coo", 3)])
++        self.assertEqual(copied.records[1].max_abs_error, 1e-8)
++        self.assertEqual(decode_checkpoint(copied.records[1])[1].item(), 3.)
++        for old, new in zip(batch.tensors, copied.tensors, strict=True):
++            self.assertTrue(torch.equal(old, new))
++            self.assertIsNot(old, new)
++
++    def test_payload_must_have_exact_length(self):
++        batch = replay.AnchorBatch((_anchor(2), _anchor(0)))
++        for payload in ((), batch.tensors[:-1], (*batch.tensors, torch.zeros(1)), (*batch.tensors, None)):
++            with self.assertRaises(ValueError):
++                batch.with_tensors(iter(payload))
++
++    def test_only_strictly_clipped_trials_are_reusable(self):
++        for seed in (None, -1., .75, 1., float("nan"), float("inf"), torch.tensor(1.)):
++            self.assertFalse(replay.can_reuse_trial(seed, 1.))
++        for delta in (0., -1., float("inf"), float("nan")):
++            self.assertFalse(replay.can_reuse_trial(2., delta))
++        self.assertTrue(replay.can_reuse_trial(torch.tensor(1.1), 1.))
++
++
++class _Stream:
++    def __init__(self, device):
++        self.device = device
++        self.waits = []
++        self.recorded = []
++        self.closed = False
++
++    def wait_stream(self, other):
++        self.waits.append(other)
++
++    def synchronize(self):
++        self.closed = True
++
++
++class GroupReplayTests(unittest.TestCase):
++    phase = "recompute_h"
++    key = (phase, "cpu")
++
++    def setUp(self):
++        stack = ExitStack()
++        self.addCleanup(stack.close)
++        cuda = SimpleNamespace(Stream=_Stream, device=nullcontext, stream=nullcontext)
++        stack.enter_context(patch.object(replay, "torch", SimpleNamespace(
++            cuda=cuda, no_grad=torch.no_grad, is_tensor=torch.is_tensor)))
++        stack.enter_context(patch.object(torch.Tensor, "record_stream",
++                                        lambda tensor, stream: stream.recorded.append(tensor)))
++        self.parent = _Stream("cpu")
++        self.stop = threading.Event()
++        self.nfe, self.solves, self.hits = ({self.phase: 0} for _ in range(3))
++
++    def make_runner(self, mesh, lanes, next_dt):
++        def factory(*, previous_first_steps, previous_derivatives, solves, derivative_cache_hits):
++            self.assertEqual(previous_derivatives, {})
++
++            def solve(rhs, state, delta, phase):
++                self.assertFalse(torch.is_grad_enabled())
++                solves[phase] += 1
++                # A fake FSAL hit saves one RHS evaluation inside a chain.
++                if self.key in previous_derivatives:
++                    derivative_cache_hits[phase] += 1
++                else:
++                    rhs(0., state)
++                gradient = rhs(delta, state)
++                previous_derivatives[self.key] = gradient
++                # Make predictions with a wrong step visibly corrupt the destination
++                # unless the fallback overwrites the entire speculative chain.
++                dt = min(float(previous_first_steps.get(self.key, delta)), delta)
++                previous_first_steps[self.key] = torch.tensor(next_dt)
++                return tuple(x + dt * dx for x, dx in zip(state, gradient, strict=True))
++
++            return solve
++
++        def h_rhs(h2, h4, *_):
++            return None, None, torch.ones_like(h2), torch.full_like(h4, 2.)
++
++        grid = list(range(mesh[-1] + 1))
++        runner = replay.GroupReplay(lanes, torch.device("cpu"), factory, {}, h_rhs, (), self.stop,
++                                    decode_checkpoint, grid, mesh)
++        self.addCleanup(runner.close)
++        return runner
++
++    def execute(self, runner, plan):
++        batch = replay.AnchorBatch(tuple(_anchor(runner.mesh[i]) for i in plan["indices"]))
++        dest = runner.run(plan, batch, self.parent, self.nfe, self.solves, self.hits)
++        self.assertEqual(tuple(dest[0].shape), (plan["points"], 1, 1))
++        self.assertEqual(tuple(dest[1].shape), (plan["points"], 1, 1, 1, 1))
++        # The caller appends the already-live terminal H to the first group.
++        size = plan["points"] - int(plan["first"])
++        return tuple(t[:size].flatten().tolist() for t in dest)
++
++    def counts(self):
++        return tuple(counter[self.phase] for counter in (self.nfe, self.solves, self.hits))
++
++    def test_wrong_prediction_is_overwritten_and_discarded_work_is_separate(self):
++        mesh = [0, 3, 6]
++        runner = self.make_runner(mesh, 2, .25)
++        plan, = build_checkpoint_groups(mesh, 2)
++        self.assertEqual(self.execute(runner, plan),
++                         ([0., .25, .5, 30., 31., 31.25], [100., 100.5, 101., 130., 132., 132.5]))
++        self.assertEqual(self.counts(), (6, 4, 2))
++        self.assertEqual(runner.stats, dict(speculative_chains=1, replayed_chains=1, discarded_rhs=3))
++        child, = runner.streams
++        self.assertEqual(child.waits, [self.parent])
++        self.assertEqual(self.parent.waits, [child])
++        self.assertEqual(len(child.recorded), 4)  # Two anchor tensors and two destination arrays.
++        self.assertFalse(self.parent.recorded)
++
++    def test_accepted_trial_and_ragged_second_group(self):
++        mesh = [0, 3, 5, 8]
++        runner = self.make_runner(mesh, 2, 4.)
++        first, tail = build_checkpoint_groups(mesh, 2)
++        self.assertEqual(self.execute(runner, first)[0], [30., 31., 50., 51., 52.])
++        self.assertEqual(self.parent.recorded, [runner.seed])
++        self.assertEqual(self.execute(runner, tail)[0], [0., 1., 2.])
++        self.assertEqual(runner.stats, dict(speculative_chains=1, replayed_chains=0, discarded_rhs=0))
++        self.assertEqual(self.counts(), (8, 5, 2))
++
++    def test_unit_chain_copies_anchor_and_preserves_previous_step(self):
++        mesh = [0, 2, 3, 5]
++        runner = self.make_runner(mesh, 2, .25)
++        plan, = build_checkpoint_groups(mesh, 3)
++        self.assertEqual(self.execute(runner, plan)[0], [0., .25, 20., 30., 31.])
++        self.assertEqual(self.counts(), (4, 2, 0))
++        self.assertEqual(runner.stats, dict(speculative_chains=0, replayed_chains=0, discarded_rhs=0))
++
++    def test_parallel_and_serial_match_over_multiple_waves(self):
++        mesh = [0, 2, 4, 7, 8, 9, 10, 13]
++        plan, = build_checkpoint_groups(mesh, 7)
++        for lanes in (1, 2, 3, 4):
++            for counter in (self.nfe, self.solves, self.hits):
++                counter[self.phase] = 0
++            runner = self.make_runner(mesh, lanes, .5)
++            values = self.execute(runner, plan)
++            if lanes == 1:
++                reference = values
++            self.assertEqual(values, reference)
++            self.assertEqual(self.counts(), (10, 6, 2))
++
++    def test_worker_cancellation_propagates_and_releases_streams(self):
++        mesh = [0, 2, 3]
++        runner = self.make_runner(mesh, 2, .25)
++        plan, = build_checkpoint_groups(mesh, 2)
++        self.stop.set()
++        with self.assertRaisesRegex(RuntimeError, "cancelled"):
++            self.execute(runner, plan)
++        runner.close()
++        self.assertTrue(runner.streams[0].closed)
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- a/flow_imb_optimized/tests/test_pipeline_retry.py
++++ b/flow_imb_optimized/tests/test_pipeline_retry.py
+@@ -17,6 +17,8 @@
+         def solve(*args, **kwargs):
+             modes.append(kwargs.get('ode_error_control', 'hamiltonian'))
+             if modes[-1] == 'joint':
++                self.assertNotIn('checkpoint_group_size', kwargs)
++                self.assertNotIn('recompute_lanes', kwargs)
+                 self.assertIsNone(refs[0](), 'First-attempt tensor survived into the joint retry')
+                 return {}
+             state = torch.empty(16)
+@@ -32,6 +34,7 @@
+             with patch.object(pipeline, '_flow_imb_memory_pipeline_impl', solve), \
+                     patch.object(torch.cuda, 'is_available', return_value=False):
+                 result = pipeline.flow_imb_memory_pipeline(4, {}, forward_executor='eta',
++                    reverse_eta_broadcast=True, checkpoint_group_size=4, recompute_lanes=2,
+                     check_operator_finite=True)
+         finally:
+             if was_enabled:
+--- /dev/null
++++ b/flow_imb_optimized/tests/test_segment_model.py
+@@ -0,0 +1,118 @@
++"""Analytical and discrete checks for the grouped checkpoint predictor."""
++
++import math
++import unittest
++
++from flow_imb_optimized._segment_model import calibrate_segment_model
++
++
++def sample(k, steps=120):
++    return dict(
++        k=k,
++        steps=steps,
++        forward_s=0.3 * steps + 0.5 * math.ceil(steps / k),
++        h_s=2 + 0.25 * (2 * k - 2),
++        o_s=1 + 0.5 * (2 * k),
++    )
++
++
++def fit(slots=2, overlap=True):
++    return calibrate_segment_model(
++        [sample(2), sample(4, 41), sample(8, 64)], batch=2, slots=slots, overlap=overlap
++    )
++
++
++class SegmentModelTests(unittest.TestCase):
++    def test_calibrates_different_windows_and_rounded_checkpoint_counts(self):
++        model = fit()
++        for coefficients, expected in (
++            (model.forward, (0.3, 0.5)),
++            (model.h, (2, 0.25)),
++            (model.o, (1, 0.5)),
++        ):
++            for actual, reference in zip(coefficients, expected):
++                self.assertAlmostEqual(actual, reference)
++
++    def test_partial_chain_and_underfilled_group(self):
++        # M=14, K=3, B=2. Reverse chains [12,14]+[9,12], [6,9]+[3,6], [0,3].
++        # H services: 2.75, 3, 2.5. O services: 4, 4, 2 (terminal anchor then no H0).
++        # With two slots producer 3 waits for O1 and O2 hides that delay.
++        out = fit().predict(3, 14)
++        self.assertEqual((out["groups"], out["checkpoints"], out["recompute_steps"]), (3, 6, 9))
++        self.assertAlmostEqual(out["forward_s"], 6.7)
++        self.assertAlmostEqual(out["reverse_s"], 12.75)
++        self.assertAlmostEqual(out["total_s"], 19.45)
++        self.assertAlmostEqual(fit(slots=3).predict(3, 14)["reverse_s"], 12.75)
++        for model in (fit(slots=1), fit(overlap=False)):
++            self.assertAlmostEqual(model.predict(3, 14)["reverse_s"], 18.25)
++            self.assertTrue(all(v is None for v in model.stationary_points(14).values()))
++
++    def test_single_group_and_unit_stride(self):
++        self.assertAlmostEqual(fit().predict(3, 4)["reverse_s"], 5.5)
++        out = fit().predict(1, 5)
++        # A leftmost H0-only group needs neither O nor H work.
++        self.assertEqual((out["groups"], out["recompute_steps"], out["checkpoints"]), (2, 0, 6))
++        self.assertAlmostEqual(out["reverse_s"], 6.5)
++
++    def test_stationary_points_on_both_branches(self):
++        o_limited = fit().stationary_points(50)
++        self.assertAlmostEqual(o_limited["o_limited"], 10)
++        self.assertAlmostEqual(o_limited["crossover"], 1)
++        self.assertIsNone(o_limited["h_limited"])
++        samples = [dict(sample(k), h_s=2 * k, o_s=1 + 0.5 * k) for k in (2, 4)]
++        model = calibrate_segment_model(samples, batch=1, slots=2)
++        points = model.stationary_points(100)
++        self.assertAlmostEqual(points["h_limited"], 10)
++        self.assertIsNone(points["o_limited"])
++        self.assertIsNone(points["crossover"])
++
++    def test_initial_h_excludes_steady_stream_contention(self):
++        data = [dict(sample(k), initial_h_s=0.8 + 0.1 * (2 * k - 2)) for k in (2, 4, 8)]
++        model = calibrate_segment_model(data, batch=2, slots=2)
++        self.assertAlmostEqual(model.initial_h[1], 0.1)
++        self.assertAlmostEqual(model.stationary_points(50)["o_limited"], math.sqrt(250))
++        # The other groups have identical steady service in this O-bound case.
++        self.assertAlmostEqual(fit().predict(4, 32)["total_s"] - model.predict(4, 32)["total_s"], 2.1)
++        with self.assertRaises(ValueError):
++            calibrate_segment_model([sample(4), data[0]], batch=2, slots=2)
++
++    def test_integer_selection_respects_candidate_set(self):
++        model = fit()
++        candidates = [5, 13, 4, 7, 20]
++        expected = min(candidates, key=lambda k: model.predict(k, 70)["total_s"])
++        self.assertEqual(model.select(70, reversed(candidates)), model.predict(expected, 70))
++        self.assertEqual(model.select(70, [18])["k"], 18)
++        with self.assertRaises(ValueError):
++            model.select(70, [])
++
++    def test_noisy_inputs_keep_services_nonnegative(self):
++        samples = [dict(sample(2), h_s=3, o_s=0.1), dict(sample(4), h_s=1, o_s=4)]
++        model = calibrate_segment_model(samples, batch=2, slots=2)
++        self.assertEqual(model.h, (2, 0))
++        self.assertEqual(model.o[0], 0)
++        self.assertGreater(model.predict(80, 101)["reverse_s"], 0)
++        self.assertIsNone(model.stationary_points(100)["o_limited"])
++
++    def test_requires_measured_full_groups_and_valid_times(self):
++        for rows in ([], [sample(2)], [sample(2), sample(2)], [sample(2), sample(4, 7)]):
++            with self.assertRaises(ValueError):
++                calibrate_segment_model(rows, batch=2, slots=2)
++        for field, val in (
++            ("forward_s", math.nan),
++            ("h_s", math.inf),
++            ("o_s", -1),
++            ("k", True),
++            ("steps", 2.5),
++        ):
++            with self.subTest(field=field), self.assertRaises(ValueError):
++                calibrate_segment_model([sample(2), dict(sample(4), **{field: val})], batch=2, slots=2)
++        with self.assertRaises(ValueError):
++            fit(overlap=1)
++        with self.assertRaises(ValueError):
++            fit(slots=0)
++        with self.assertRaises(ValueError):
++            fit().predict(0, 10)
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- /dev/null
++++ b/flow_imb_optimized/tests/test_segment_planner.py
+@@ -0,0 +1,276 @@
++"""CPU-only calibration, validity and capacity checks for grouped replay."""
++
++import math
++import unittest
++
++from flow_imb_optimized.segment_planner import plan_eta_segments
++
++
++MIB = 2**20
++GIB = 2**30
++DENSE = 4 * (64**4 + 64**2)
++
++
++class SegmentPlannerTests(unittest.TestCase):
++    base = (40, 1, 2, 1)
++    fast = (20, 2, 2, 2)
++    other = (10, 4, 3, 2)
++    counts = (13, 17, 17, 17)
++
++    def sample(self, case, **changes):
++        k, batch, _, _ = case
++        value = {self.base: 65.0, self.fast: 61.0, self.other: 63.0}.get(case, 64.0)
++        chains = math.ceil(120 / k)
++        data = dict(
++            wall_s=value,
++            forward_s=20.0,
++            reverse_s=value - 21.0,
++            grid_key="prefix-120",
++            work_key=f"recompute-{120 - chains}-{k}",
++            peak_bytes=(35 * GIB, 34 * GIB, 34 * GIB, 34 * GIB),
++            checkpoint_cpu_bytes=(chains + 1) * 3 * MIB,
++            pinned_staging_bytes=min(chains, 4 * batch) * 3 * MIB,
++            correct=True,
++        )
++        return dict(data, **changes)
++
++    def plan(self, *, settings=None, **changes):
++        config = dict(
++            gpu_ids=[0, 1, 2, 3],
++            operator_counts=self.counts,
++            ckpt_step=40,
++            segment_slots=2,
++            checkpoint_prefetch_slots=4,
++            prefetch=True,
++            forward_executor="eta",
++            reverse_eta_broadcast=True,
++            ode_error_control="hamiltonian",
++            h_recompute_policy="current",
++        )
++        config.update(settings or {})
++        options = dict(
++            total_steps=6397,
++            intervals=120,
++            gpu_memory_budget_bytes=(37 * GIB,) * 4,
++            checkpoint_memory_budget_bytes=64 * GIB,
++            schedules=[self.base, self.fast, self.other],
++            probe=self.sample,
++        )
++        options.update(changes)
++        return plan_eta_segments(64, {}, config, **options)
++
++    def assert_case(self, plan, case):
++        kw = plan.pipeline_kwargs
++        fields = ("ckpt_step", "checkpoint_group_size", "segment_slots", "recompute_lanes")
++        self.assertEqual(tuple(kw[name] for name in fields), case)
++        self.assertEqual(kw["max_segment_slots"], case[2])
++        self.assertEqual(tuple(kw["operator_counts"]), self.counts)
++        self.assertIs(kw["adaptive_checkpoint"], False)
++
++    def test_changes_k_without_confusing_recompute_with_grid_work(self):
++        result = self.plan()
++        self.assert_case(result, self.fast)
++        self.assertEqual(len(result.trials), 3)
++        self.assertFalse(result.excluded)
++
++    def test_common_window_duplicate_removal_and_alternating_order(self):
++        visits = []
++
++        def record(case):
++            visits.append(case)
++            return self.sample(case)
++
++        candidates = [self.base, self.other, self.fast]
++        result = self.plan(intervals=None, schedules=[*candidates, self.fast], repeats=2, probe=record)
++        self.assertEqual(result.intervals, 120)  # Three slots of four ten-step spans.
++        self.assertEqual(visits, candidates + candidates[::-1])
++        self.assertEqual(len(result.trials), 3)
++
++    def test_default_search_and_replay_limit_include_final_anchor(self):
++        result = self.plan(schedules=None)
++        self.assertIn(self.base, [trial.case for trial in result.trials])
++        self.assertIn(self.fast, [trial.case for trial in result.trials])
++        self.assert_case(self.plan(settings=dict(replay_max_points=41)), self.fast)
++        with self.assertRaises(ValueError):
++            self.plan(
++                settings=dict(replay_max_points=40),
++                probe=lambda case: self.fail("Unsafe geometry reached a probe"),
++            )
++
++    def test_same_k_needs_matching_work_and_all_k_need_matching_grid(self):
++        twin = (20, 2, 2, 1)
++        for pair, field in [([self.fast, twin], "work_key"), ([self.fast, self.base], "grid_key")]:
++            with self.subTest(field=field), self.assertRaises(ValueError):
++                self.plan(schedules=pair, probe=lambda c, f=field: self.sample(c, **{f: str(c)}))
++
++    def test_gain_threshold_applies_only_to_feasible_current_settings(self):
++        def close(case):
++            return self.sample(case, wall_s={self.base: 65.0, self.fast: 64.6, self.other: 64.8}[case])
++
++        self.assert_case(self.plan(probe=close), self.base)
++        self.assert_case(self.plan(probe=close, min_gain=0), self.fast)
++        self.assert_case(self.plan(probe=close, schedules=[self.other, self.fast]), self.fast)
++        failed = self.plan(probe=lambda c: None if c == self.base else close(c))
++        self.assert_case(failed, self.fast)
++        self.assertTrue(failed.excluded)
++
++    def test_repetitions_use_median_and_worst_rank_memory(self):
++        noisy = iter([61.0, 97.0, 62.0])
++        result = self.plan(
++            repeats=3,
++            probe=lambda c: self.sample(c, wall_s=next(noisy)) if c == self.fast else self.sample(c),
++        )
++        self.assert_case(result, self.fast)
++        peaks = iter([34, 38, 34])
++
++        def intermittent(case):
++            if case != self.fast:
++                return self.sample(case)
++            return self.sample(case, peak_bytes=(34 * GIB,) * 3 + (next(peaks) * GIB,))
++
++        result = self.plan(repeats=3, probe=intermittent)
++        self.assert_case(result, self.other)
++        self.assertTrue(result.excluded)
++
++    def test_full_archive_and_pinned_window_are_both_charged(self):
++        # The probe covers only 120 steps. Production has ceil(6397/20)=320
++        # intervals, plus H0 and four staging slots holding two anchors each.
++        for archive in (DENSE, 4 * MIB):
++            required = 321 * archive + 8 * DENSE
++            options = dict(schedules=[self.fast])
++            if archive != DENSE:
++                options["archive_bytes_per_checkpoint"] = archive
++            with self.subTest(archive=archive):
++                self.assert_case(self.plan(**options, checkpoint_memory_budget_bytes=required), self.fast)
++                with self.assertRaises(ValueError):
++                    self.plan(**options, checkpoint_memory_budget_bytes=required - 1)
++        result = self.plan(checkpoint_memory_budget_bytes=12 * GIB)
++        self.assert_case(result, self.base)
++        self.assertTrue(result.excluded)
++
++    def test_staging_capped_by_chain_count_or_disabled(self):
++        # Twelve chains fit within the nominal sixteen-anchor staging window.
++        for prefetch, extra in ((True, 12), (False, 0)):
++            options = dict(
++                schedules=[self.other],
++                total_steps=120,
++                settings=dict(prefetch=prefetch),
++                probe=self.sample if prefetch else lambda c: self.sample(c, pinned_staging_bytes=0),
++            )
++            bound = (13 + extra) * DENSE
++            with self.subTest(prefetch=prefetch):
++                self.assert_case(self.plan(**options, checkpoint_memory_budget_bytes=bound), self.other)
++                with self.assertRaises(ValueError):
++                    self.plan(**options, checkpoint_memory_budget_bytes=bound - 1)
++
++    def test_observed_payload_and_numeric_validity_override_speed(self):
++        result = self.plan(probe=lambda case: self.sample(case, correct=case != self.fast))
++        self.assert_case(result, self.other)
++        # A four-MiB archive estimate plus three dense staged anchors fits.
++        # Actual measurements at 35 MiB per saved/staged point break the cap.
++        with self.assertRaises(ValueError):
++            self.plan(
++                schedules=[self.base],
++                total_steps=120,
++                archive_bytes_per_checkpoint=4 * MIB,
++                checkpoint_memory_budget_bytes=220 * MIB,
++                probe=lambda case: self.sample(
++                    case, checkpoint_cpu_bytes=140 * MIB, pinned_staging_bytes=105 * MIB
++                ),
++            )
++
++    def test_working_set_rechecks_driver_capacity_and_retries(self):
++        def measure(case, **changes):
++            details = dict(
++                peak_bytes=(38 * GIB,) * 4,
++                allocated_bytes=(24 * GIB,) * 4,
++                free_bytes=(39 * GIB,) * 4,
++                retry_counts=(0, 0, 0, 0),
++            )
++            return self.sample(case, **dict(details, **changes))
++
++        options = dict(schedules=[self.fast], memory_policy="working_set")
++        self.assert_case(self.plan(**options, probe=measure), self.fast)
++        with self.assertRaises(ValueError):
++            self.plan(schedules=[self.fast], probe=measure, memory_policy="reserved")
++        for update in (
++            dict(allocated_bytes=(38 * GIB,) * 4),
++            dict(free_bytes=(38 * GIB,) * 4),
++            dict(retry_counts=(0, 0, 0, 1)),
++        ):
++            with self.subTest(update=update), self.assertRaises(ValueError):
++                self.plan(**options, probe=lambda c, change=update: measure(c, **change))
++        self.assert_case(
++            self.plan(
++                **options, max_alloc_retries=1, probe=lambda c: measure(c, retry_counts=(0, 0, 0, 1))
++            ),
++            self.fast,
++        )
++
++    def test_rejects_invalid_or_unusable_samples(self):
++        with self.assertRaises(ValueError):
++            self.plan(probe=lambda c: None)
++        for bad in (
++            dict(correct=False),
++            dict(wall_s=math.nan),
++            dict(forward_s=math.inf),
++            dict(reverse_s=0),
++            dict(grid_key=""),
++            dict(work_key=""),
++            dict(peak_bytes=(34 * GIB,) * 3),
++        ):
++            with self.subTest(bad=bad), self.assertRaises(ValueError):
++                self.plan(probe=lambda c, change=bad: self.sample(c, **change))
++
++    def test_static_selector_combines_partition_and_segments(self):
++        from flow_imb_optimized import select_static_schedule
++
++        def make(counts, seconds, batch, lanes):
++            return dict(
++                schedule=dict(
++                    operator_counts=counts,
++                    ckpt_step=20,
++                    segment_slots=2,
++                    checkpoint_group_size=batch,
++                    recompute_lanes=lanes,
++                ),
++                seconds=[seconds],
++                gpu_peak_bytes=[30] * 4,
++            )
++
++        choice = select_static_schedule(
++            [make([16] * 4, 12, 1, 1), make(self.counts, 11, 2, 2)],
++            n=64,
++            gpu_memory_budget_bytes=[31] * 4,
++        )
++        self.assertEqual((choice["checkpoint_group_size"], choice["recompute_lanes"]), (2, 2))
++        self.assertEqual(tuple(choice["operator_counts"]), self.counts)
++        with self.assertRaises(ValueError):
++            select_static_schedule([make(self.counts, 12, 1, 2)], n=64, gpu_memory_budget_bytes=[40] * 4)
++
++    def test_observations_include_failed_measurements(self):
++        log = []
++        plan = self.plan(
++            probe=lambda c: None if c == self.other else self.sample(c),
++            on_sample=lambda *args: log.append(args),
++        )
++        self.assertEqual(len(plan.observations), 3)
++        self.assertEqual(log[-1], (self.other, 0, None))
++        self.assertEqual(plan.observations[-1]["reason"], "oom")
++
++    def test_rejects_invalid_schedule_parameters(self):
++        for case in ((0, 1, 2, 1), (20, 0, 2, 1), (20, 2, 0, 1), (20, 2, 2, 3)):
++            with self.subTest(case=case), self.assertRaises(ValueError):
++                self.plan(schedules=[case])
++        for change in (
++            dict(total_steps=0),
++            dict(repeats=0),
++            dict(memory_policy="invalid"),
++            dict(gpu_memory_budget_bytes=(37 * GIB,) * 3),
++        ):
++            with self.subTest(change=change), self.assertRaises(ValueError):
++                self.plan(**change)
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- a/flow_imb_optimized/tests/test_switches.py
++++ b/flow_imb_optimized/tests/test_switches.py
+@@ -248,9 +248,10 @@
+             and any(isinstance(child, ast.Assign) and any(isinstance(t, ast.Name) and t.id=='recompute_nfe_before'
+                 for t in child.targets) for child in node.body))
+         start = next(i for i,node in enumerate(owner.body) if isinstance(node, ast.If)
+-                     and ast.unparse(node.test)=='optimization_settings.preallocate_replay')
+-        end = next(i for i in range(start,len(owner.body)) if isinstance(owner.body[i],ast.Delete)
+-                   and ast.unparse(owner.body[i])=='del h2, h4')
++                     and ast.unparse(node.test)=='grouped')
++        end = next(i for i in range(start,len(owner.body)) if isinstance(owner.body[i],ast.If)
++                   and ast.unparse(owner.body[i].test)=='not grouped'
++                   and ast.unparse(owner.body[i].body[0])=='del h2, h4')
+         code = compile(ast.fix_missing_locations(ast.Module(owner.body[start:end+1], [])), 'actual_replay', 'exec')
+         for first in (False, True):
+             results = []
+@@ -259,7 +260,7 @@
+                 def solve(rhs,state,delta,counter):
+                     calls.append(delta)
+                     return tuple(v+delta for v in state)
+-                scope=dict(torch=torch, optimization_settings=Options(preallocate_replay=preallocate),
++                scope=dict(torch=torch, grouped=False, optimization_settings=Options(preallocate_replay=preallocate),
+                     plan=dict(start=0,end=4,first=first,points=5 if first else 4),
+                     h2=torch.zeros(2,2), h4=torch.zeros(2,2,2,2), replay_grid=list(range(5)),
+                     _solve=solve, _recompute_rhs=None, _copy_device_tensor=lambda v,*args:v,

@@ -1,0 +1,15 @@
+--- workspace/h_recompute_schedule.py
++++ bundle/h_recompute_schedule.py
+@@ -12,8 +12,10 @@
+         self.candidates = (0,) if policy == 'current' else low
+         if policy == 'fixed_low':
+             self.candidates = low[:1]
+-        if policy == 'rotate_low' and (len(counts) != 3 or len(low) != 2 or max(counts) == min(counts)):
+-            raise ValueError('rotate_low requires three batches [k+1,k,k]')
++        if policy == 'rotate_low' and not (
++                (len(counts) == 3 and len(low) == 2 and max(counts) != min(counts))
++                or (len(counts) == 4 and len(low) >= 2)):
++            raise ValueError('rotate_low requires original three-batch layout or four GPUs with >=2 minimum batches')
+ 
+     def producer(self, position):
+         return self.candidates[position % len(self.candidates)]

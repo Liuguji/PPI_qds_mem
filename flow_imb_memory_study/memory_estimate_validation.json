@@ -1,0 +1,7 @@
+{
+  "status": "passed",
+  "checks": 9,
+  "python": "3.10.22",
+  "script_sha256": "6c0a3fd7c51a1e8228d1202e5828b3cda18879880fa49096cbac60533f8b7cc7",
+  "scope": "integer arithmetic and scenario formula checks; no n=49 GPU integration"
+}

@@ -1,0 +1,42 @@
+--- a/flow_imb_optimized/rhs_kernels.py
++++ b/flow_imb_optimized/rhs_kernels.py
+@@ -352,6 +352,22 @@
+     return eta2, eta4, dh2, dh4
+ 
+ 
++def _con42_axis(a, b, no):
++    """Accumulate the four mode products directly into a private contiguous tensor."""
++    n = a.shape[0]
++    result = torch.mm(a.view(n**3, n), b).view_as(a)
++    # Broadcast only the small left factor. The tensor keeps its original
++    # layout for both middle contractions (over c and b, respectively).
++    for count, width, left, sign in (
++            (n*n, n, b, -1), (n, n*n, b.T, 1)):
++        dest = result.view(count, n, width)
++        torch.baddbmm(dest, left.expand(count, -1, -1), a.view(count, n, width),
++                      beta=1, alpha=sign, out=dest)
++    dest = result.view(n, n**3)
++    torch.addmm(dest, b, a.view(n, n**3), beta=1, alpha=-1, out=dest)
++    return result.mul_(no.reshape_as(a))
++
++
+ def h_optimized_fused(h2, h4, ex, no, reverse=False):
+     """``h_optimized`` with the fused eta assembly."""
+     eta2, eta4 = build_eta_fused(h2, h4, ex, no)
+@@ -360,8 +376,14 @@
+         eta2.neg_()
+         eta4.neg_()
+     dh2 = _con22_torch(eta2, h2)
+-    dh4 = con42_owned(eta4, h2, no)
+-    dh4.sub_(con42_owned(h4, eta2, no))
++    contract = con42_owned
++    if (h4.is_cuda and h2.shape[0] >= 32 and h2.dtype == h4.dtype == torch.float32
++            and not torch.is_grad_enabled() and not torch.is_autocast_enabled()
++            and not torch.backends.cuda.matmul.allow_tf32
++            and all(x.is_contiguous() for x in (h4, h2, eta4, eta2))):
++        contract = _con42_axis
++    dh4 = contract(eta4, h2, no)
++    dh4.sub_(contract(h4, eta2, no))
+     return eta2, eta4, dh2, dh4
+ 
+ 

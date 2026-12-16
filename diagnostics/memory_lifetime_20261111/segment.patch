@@ -1,0 +1,10 @@
+--- a/flow_imb_optimized/pipeline.py
++++ b/flow_imb_optimized/pipeline.py
+@@ -1586,6 +1586,7 @@
+                 # is an optional diagnostic; the next step is re-anchored
+                 # from segment again.
+                 local_operators = result[2:]
++                operator_states[rank] = list(local_operators)
+                 del result
+             operator_states[rank] = list(local_operators)
+             compute_end.record(stream)

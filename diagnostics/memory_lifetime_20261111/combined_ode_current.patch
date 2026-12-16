@@ -1,0 +1,11 @@
+--- a/flow_imb_optimized/ode_lowmem.py
++++ b/flow_imb_optimized/ode_lowmem.py
+@@ -273,6 +273,8 @@
+         # while evaluating the next stage or constructing its error scale.
+         if config.release_stage_rhs:
+             del f
++        if i < stages - 2:
++            del yi
+     h_sizes = getattr(func, '_h_error_sizes', None)
+     h_only = bool(config.h_only_error and config.h_only_vector and stage_major and h_sizes)
+     if h_only:

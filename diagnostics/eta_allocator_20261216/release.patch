@@ -1,0 +1,1218 @@
+--- /dev/null
++++ b/flow_imb_optimized/_eta_search.py
+@@ -0,0 +1,65 @@
++"""Candidate layouts for a fixed rank-0 producer and homogeneous peers."""
++
++from collections.abc import Mapping, Set
++
++from .memory_pipeline_scheduling import _integer, static_operator_counts
++
++
++def _balanced_peers(n, cards, owner):
++    width, extra = divmod(n - owner, cards - 1)
++    return (owner,) + (width,) * (cards - 1 - extra) + (width + 1,) * extra
++
++
++def owner_frontier(n, cards, *, max_peer_extra=1):
++    """Keep the equal split, then the lightest owner for each peer width cap.
++
++    With peer cap m, the owner needs at least max(1, n - (cards - 1) * m)
++    rows. Balancing the rest realizes that bound. If all peers have the same
++    nondecreasing time per width in each phase, their bottleneck depends only
++    on their widest shard. With nondecreasing owner times, this representative
++    cannot be slower than any split whose widest peer is m.
++
++    Only caps from ceil(n/cards) through ceil(n/cards) + max_peer_extra are
++    probed. Wider peers, heterogeneous costs, kernel shape effects and transfer
++    contention can all make an omitted layout faster in practice.
++    """
++    n = _integer(n, 1, "n")
++    cards = _integer(cards, 1, "cards")
++    extra = _integer(max_peer_extra, 0, "max_peer_extra")
++    if cards > n:
++        raise ValueError("Each active GPU needs at least one row")
++    base = static_operator_counts(n, cards)
++    layouts = [base]
++    if cards > 1:
++        for cap in range(base[0], base[0] + extra + 1):
++            owner = max(1, n - (cards - 1) * cap)
++            if owner < layouts[-1][0]:
++                layouts.append(_balanced_peers(n, cards, owner))
++            if owner == 1:
++                break
++    return tuple(layouts)
++
++
++def owner_neighbors(n, counts):
++    """Move one row off or onto rank 0, in that order, balancing peers anew.
++
++    Keep every shard nonempty and cap rank 0 at its default equal-split width.
++    Put any leftover peer rows on the highest ranks for deterministic ties.
++    """
++    n = _integer(n, 1, "n")
++    if isinstance(counts, (Mapping, Set, str, bytes)):
++        raise ValueError("counts must be ordered by rank")
++    try:
++        counts = tuple(counts)
++    except TypeError as exc:
++        raise ValueError("counts must be ordered by rank") from exc
++    cards = len(counts)
++    counts = static_operator_counts(n, cards, counts)
++    if cards == 1:
++        return ()
++    limit = (n + cards - 1) // cards
++    return tuple(
++        _balanced_peers(n, cards, owner)
++        for owner in (counts[0] - 1, counts[0] + 1)
++        if 1 <= owner <= limit
++    )
+--- /dev/null
++++ b/flow_imb_optimized/_eta_trials.py
+@@ -0,0 +1,152 @@
++"""Validate synchronized ETA samples. Keep reserved and live byte counts distinct."""
++
++from dataclasses import dataclass
++from math import isfinite
++from statistics import median
++
++from .memory_pipeline_scheduling import _integer, static_operator_counts
++
++
++@dataclass(frozen=True)
++class EtaTrial:
++    counts: tuple
++    wall_s: tuple
++    forward_s: float
++    reverse_s: float
++    peaks: tuple  # Reserved bytes, retained for compatibility.
++    allocated: tuple = ()
++    free: tuple = ()
++    retries: tuple = ()
++    graph_fallbacks: int = 0
++    additional_reserved: tuple = ()  # Maximum growth above each measurement's starting footprint.
++
++    @property
++    def median_s(self):
++        return median(self.wall_s)
++
++
++def usable_bytes(free, headroom):
++    """Available bytes for additional reservations after retaining driver headroom."""
++    return tuple(int(v * (1 - headroom)) for v in free)
++
++
++def _sample(counts, sample, policy):
++    def vector(name, minimum=1):
++        x = tuple(_integer(v, minimum, name) for v in sample.get(name, ()))
++        if len(x) != len(counts):
++            raise ValueError(f"One peak required per GPU for {name}")
++        return x
++
++    times = tuple(float(sample[k]) for k in ("wall_s", "forward_s", "reverse_s"))
++    if not all(isfinite(v) and v > 0 for v in times):
++        raise ValueError("Invalid probe timing")
++    reserved = vector("peak_bytes")
++    detailed = policy == "working_set" or "allocated_bytes" in sample
++    allocated = vector("allocated_bytes") if detailed else ()
++    free = vector("free_bytes", 0) if detailed else ()
++    retries = vector("retry_counts", 0) if detailed else ()
++    initial = (
++        vector("initial_reserved_bytes", 0) if "initial_reserved_bytes" in sample else (0,) * len(counts)
++    )
++    if any(before > peak for before, peak in zip(initial, reserved)):
++        raise ValueError("Starting reservation exceeds reserved peak")
++    growth = tuple(peak - before for peak, before in zip(reserved, initial))
++    fallback = _integer(sample.get("graph_fallbacks", 0), 0, "graph_fallbacks")
++    if any(a > r for a, r in zip(allocated, reserved)):
++        raise ValueError("Allocated peak exceeds reserved peak")
++    return EtaTrial(counts, (times[0],), *times[1:], reserved, allocated, free, retries, fallback, growth)
++
++
++def _merge(rows):
++    def aggregate(field, reducer):
++        vectors = [getattr(row, field) for row in rows]
++        if len(set(map(len, vectors))) != 1:
++            raise ValueError("Inconsistent memory telemetry across repetitions")
++        return tuple(map(reducer, zip(*vectors)))
++
++    return EtaTrial(
++        rows[0].counts,
++        tuple(row.wall_s[0] for row in rows),
++        median(row.forward_s for row in rows),
++        median(row.reverse_s for row in rows),
++        aggregate("peaks", max),
++        aggregate("allocated", max),
++        aggregate("free", min),
++        aggregate("retries", sum),
++        sum(row.graph_fallbacks for row in rows),
++        aggregate("additional_reserved", max),
++    )
++
++
++def measure_trials(
++    n,
++    candidates,
++    caps,
++    probe,
++    repeats,
++    min_gain,
++    policy,
++    headroom,
++    *,
++    screen=False,
++    finalists=None,
++    max_alloc_retries=0,
++):
++    """One comparable workload per call. An invalid sample removes its entire layout."""
++    rows = {b: [] for b in candidates}
++    excluded = []
++    work = None
++    if finalists is not None and repeats != 1:
++        raise ValueError("Early exit requires one verification pass")
++    verified = 0
++    for pass_id in range(repeats):
++        for b in candidates if pass_id % 2 == 0 else reversed(candidates):
++            if b not in rows:
++                continue
++            sample = probe(b)
++            reason = None
++            if sample is None:
++                reason = "oom"
++            else:
++                token = sample["work_key"]
++                if not token or (work is not None and token != work):
++                    raise ValueError("Probes used different numerical work")
++                work = token
++                row = _sample(b, sample, policy)
++                charged = row.allocated if policy == "working_set" else row.peaks
++                # The screening grid has a different checkpoint stride. Its
++                # allocator pressure is not evidence about production capacity.
++                if screen:
++                    rows[b].append(row)
++                elif any(v > cap for v, cap in zip(charged, caps)):
++                    reason = "allocated" if policy == "working_set" else "memory"
++                elif policy == "working_set" and any(
++                    r > c for r, c in zip(row.additional_reserved, usable_bytes(row.free, headroom))
++                ):
++                    reason = "headroom"
++                elif policy == "working_set" and max(row.retries) > max_alloc_retries:
++                    reason = "allocator_retry"
++                else:
++                    rows[b].append(row)
++                    verified += 1
++                    if finalists is not None and verified >= finalists:
++                        break
++            if reason is not None:
++                excluded.append((b, reason))
++                del rows[b]
++    trials = [_merge(samples) for samples in rows.values() if samples]
++    trials.sort(
++        key=lambda t: (
++            t.median_s,
++            sum(t.retries),
++            t.graph_fallbacks,
++            max(p / c for p, c in zip(t.peaks, caps)),
++            t.counts,
++        )
++    )
++    base = static_operator_counts(n, len(caps))
++    for k, trial in enumerate(trials):
++        if trial.counts == base and trials[0].median_s >= (1 - min_gain) * trial.median_s:
++            trials.insert(0, trials.pop(k))
++            break
++    return tuple(trials), tuple(excluded)
+--- a/flow_imb_optimized/eta_calibration.py
++++ b/flow_imb_optimized/eta_calibration.py
+@@ -15,7 +15,7 @@
+ import platform
+ import time
+ 
+-from .memory_pipeline_scheduling import static_operator_counts
++from .memory_pipeline_scheduling import _integer, static_operator_counts
+ 
+ 
+ def _positive(value, key):
+@@ -121,13 +121,21 @@
+     return hashlib.sha256(json.dumps(work, sort_keys=True, allow_nan=False).encode()).hexdigest()
+ 
+ 
+-def make_eta_probe(n, model, settings, *, intervals=None):
++def make_eta_probe(n, model, settings, *, intervals=None, warmup_intervals=4):
+     """Build a callable measuring the original grid prefix for each partition.
+ 
+-    The first solve of each layout warms up at most four intervals outside
+-    wall_s. A caller accounting for planning cost should time the whole search.
++    Warm each layout once outside wall_s, or set warmup_intervals=0 to skip.
++    A caller accounting for planning cost should time the whole search.
++
++    Per-GPU tuples follow gpu_ids. peak_bytes and allocated_bytes are PyTorch
++    reserved and allocated peaks including allocations live at reset. free_bytes
++    is driver-reported free memory after cache cleanup, before the measured
++    solve. initial_reserved_bytes is the allocator footprint already excluded
++    from that free memory and included in peak_bytes. retry_counts and the total
++    forward/reverse H graph_fallbacks count only the measured solve.
+     """
+     n = _positive(n, 'n')
++    warmup_intervals = _integer(warmup_intervals, 0, 'warmup_intervals')
+     ids = _gpu_ids(settings)
+     if len(ids) > n:
+         raise ValueError('Each selected GPU must have at least one site')
+@@ -162,14 +170,15 @@
+ 
+     def measure(counts):
+         import torch
++        from . import h_stage_graph
+         from .pipeline import flow_imb_memory_pipeline
+ 
+         params = dict(options, operator_counts=counts)
+-        if counts not in warmed:
++        if warmup_intervals and counts not in warmed:
+             # The solver sizes its reverse buffers from mem_get_info at entry.
+             # A prior candidate's cached blocks otherwise bias this preflight.
+             clear_allocations()
+-            warm = dict(params, qmax=min(5, params['qmax']), ckpt_step=min(2, stride))
++            warm = dict(params, qmax=min(warmup_intervals + 1, params['qmax']), ckpt_step=min(2, stride))
+             flow_imb_memory_pipeline(n, model, **warm)
+         gc.collect()
+         for device in ids:
+@@ -178,26 +187,50 @@
+                 torch.cuda.empty_cache()
+                 torch.cuda.reset_peak_memory_stats(device)
+         warmed.add(counts)
++
++        # Cumulative process counters can include earlier probes and warmups.
++        # Snapshot them instead of resetting other callers' diagnostics.
++        def retries(device):
++            return int(torch.cuda.memory_stats(device)['num_alloc_retries'])
++
++        def fallbacks():
++            return sum(int(stats['fallbacks']) for stats in h_stage_graph.stats().values())
++
++        free = tuple(int(torch.cuda.mem_get_info(device)[0]) for device in ids)
++        initial = tuple(int(torch.cuda.memory_reserved(device)) for device in ids)
++        retries_before = tuple(retries(device) for device in ids)
++        fallbacks_before = fallbacks()
+         start = time.perf_counter()
+         result = flow_imb_memory_pipeline(n, model, **params)
+         for device in ids:
+             torch.cuda.synchronize(device)
+         wall = time.perf_counter() - start
+         peaks = tuple(int(torch.cuda.max_memory_reserved(device)) for device in ids)
++        allocated = tuple(int(torch.cuda.max_memory_allocated(device)) for device in ids)
++        retry_counts = tuple(retries(dev) - before for dev, before in zip(ids, retries_before))
++        graph_fallbacks = fallbacks() - fallbacks_before
++        if min(retry_counts) < 0 or graph_fallbacks < 0:
++            raise RuntimeError('Calibration counters were reset during the measured solve')
+         return dict(wall_s=wall, forward_s=result['timing']['forward_joint_s'],
+                     reverse_s=result['timing']['backward_pipeline_s'], peak_bytes=peaks,
++                    allocated_bytes=allocated, free_bytes=free, initial_reserved_bytes=initial,
++                    retry_counts=retry_counts,
++                    graph_fallbacks=graph_fallbacks,
+                     work_key=_work_key(result, counts))
+ 
+     def probe(counts):
+-        """Return None only on a genuine CUDA allocation failure."""
++        """Return None for a CUDA OOM or the solver's reverse GPU capacity check."""
+         import torch
+ 
+         counts = static_operator_counts(n, len(ids), counts)
+         try:
+             sample = measure(counts)
+-        except RuntimeError as error:
++        except (RuntimeError, ValueError) as error:
+             # A reverse worker may wrap the original CUDA exception.
+-            if not any(isinstance(e, torch.cuda.OutOfMemoryError)
++            if not any(isinstance(e, torch.cuda.OutOfMemoryError) or
++                       (isinstance(e, ValueError) and str(e) ==
++                        'Static reverse buffers exceed the GPU budget measured at startup; '
++                        'select smaller checkpoint spans or fewer slots before running')
+                        for e in (error, error.__cause__)):
+                 raise
+             sample = None
+--- a/flow_imb_optimized/eta_planner.py
++++ b/flow_imb_optimized/eta_planner.py
+@@ -5,26 +5,14 @@
+ """
+ 
+ from dataclasses import dataclass
+-from math import ceil, isfinite
+-from statistics import median
++from math import ceil
+ from time import perf_counter
+ 
++from ._eta_search import owner_frontier, owner_neighbors
++from ._eta_trials import EtaTrial as EtaTrial, measure_trials, usable_bytes
+ from ._partition_dp import optimize_partition
+ from ._plan_cache import load_plan, plan_key, save_plan
+ from .memory_pipeline_scheduling import _integer, static_operator_counts
+-
+-
+-@dataclass(frozen=True)
+-class EtaTrial:
+-    counts: tuple
+-    wall_s: tuple
+-    forward_s: float
+-    reverse_s: float
+-    peaks: tuple
+-
+-    @property
+-    def median_s(self):
+-        return median(self.wall_s)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -35,6 +23,9 @@
+     excluded: tuple = ()
+     calibration_s: float = 0.0
+     cache_key: str = ""
++    screening: tuple = ()
++    strategy: str = "sweep"
++    memory_policy: str = "reserved"
+ 
+     def break_even_runs(self, full_intervals, probe_intervals):
+         """Linear estimate vs the measured equal split. Includes cold calibration."""
+@@ -56,7 +47,7 @@
+     return caps
+ 
+ 
+-def _costs(tables, caps):
++def _costs(tables, caps, *, measured_live=False):
+     """Reject unsupported shapes and peaks above each individual card's budget."""
+     if len(tables) != len(caps):
+         raise ValueError("Need one cost table per active GPU")
+@@ -65,7 +56,9 @@
+         row = {}
+         for width, (f, r, peak) in table.items():
+             width = _integer(width, 1, "width")
+-            if _integer(peak, 1, "peak bytes") <= cap:
++            # The legacy table is reserved-only. It cannot disqualify a layout
++            # under a live cap if a real probe will recheck both quantities.
++            if _integer(peak, 1, "peak bytes") <= cap or measured_live:
+                 row[width] = (f, r)
+         costs.append(row)
+     return costs
+@@ -83,7 +76,16 @@
+     return optimize_partition(n, _costs(rank_costs, caps), reference=reference_counts)
+ 
+ 
+-def eta_candidates(n, *, gpu_memory_budget_bytes, rank_costs=None, max_candidates=4):
++def eta_candidates(
++    n,
++    *,
++    gpu_memory_budget_bytes,
++    rank_costs=None,
++    max_candidates=4,
++    strategy="sweep",
++    memory_policy="reserved",
++    max_peer_extra=2,
++):
+     """Seed with calibrated DP and balanced layouts, then probe nearby transfers.
+ 
+     The fixed inverse H producer is rank 0. For a homogeneous pool, give its
+@@ -94,7 +96,12 @@
+     limit = _integer(max_candidates, 1, "max_candidates")
+     g = len(caps)
+     base = static_operator_counts(n, g)
+-    costs = _costs(rank_costs, caps) if rank_costs is not None else None
++    _options(strategy, memory_policy)
++    costs = (
++        _costs(rank_costs, caps, measured_live=memory_policy == "working_set")
++        if rank_costs is not None
++        else None
++    )
+     choices = []
+ 
+     def add(b):
+@@ -107,7 +114,18 @@
+     if costs is not None:
+         add(optimize_partition(n, costs, reference=base)[0])
+     add(base)
+-    if g > 1:
++    if strategy in ("frontier", "race"):
++        frontier = owner_frontier(n, g, max_peer_extra=max_peer_extra)
++        for b in frontier:
++            add(b)
++        if costs is None:
++            # With spare probes, allow shape-specific departures from monotonicity.
++            for center in frontier[1:]:
++                for b in owner_neighbors(n, center):
++                    if max(b[1:]) <= base[0] + max_peer_extra:
++                        add(b)
++            return tuple(choices)
++    if strategy == "sweep" and g > 1:
+         current = list(base)
+         cap = max(base) + int(n % g == 0)
+         while current[0] > 1:
+@@ -119,7 +137,13 @@
+             add(current)
+     # If the probe budget is small, retain both ends of the producer sweep.
+     # This also handles non-monotone tables missing intermediate widths.
+-    if g > 1 and limit > 1 and _entries_valid(current, costs) and tuple(current) not in choices:
++    if (
++        strategy == "sweep"
++        and g > 1
++        and limit > 1
++        and _entries_valid(current, costs)
++        and tuple(current) not in choices
++    ):
+         if len(choices) == limit and (costs is None or limit > 2):
+             choices[-1] = tuple(current)
+     if costs is not None and len(choices) < limit:
+@@ -145,49 +169,16 @@
+     return costs is None or all(w in row for w, row in zip(counts, costs))
+ 
+ 
+-def _evaluate(n, candidates, caps, probe, repeats, min_gain, key):
+-    start = perf_counter()
+-    rows = {b: [] for b in candidates}
+-    excluded = []
+-    work = None
+-    for pass_id in range(repeats):
+-        for counts in candidates if pass_id % 2 == 0 else reversed(candidates):
+-            if counts not in rows:
+-                continue
+-            sample = probe(counts)
+-            if sample is None:
+-                excluded.append((counts, "oom"))
+-                del rows[counts]
+-                continue
+-            peaks = tuple(_integer(p, 1, "peak bytes") for p in sample["peak_bytes"])
+-            if len(peaks) != len(caps):
+-                raise ValueError("One peak required per GPU")
+-            if any(p > cap for p, cap in zip(peaks, caps)):
+-                excluded.append((counts, "memory"))
+-                del rows[counts]
+-                continue
+-            token = sample["work_key"]
+-            if not token or (work is not None and work != token):
+-                raise ValueError("Probes used different numerical work")
+-            work = token
+-            times = tuple(float(sample[k]) for k in ("wall_s", "forward_s", "reverse_s"))
+-            if not all(isfinite(v) and v > 0 for v in times):
+-                raise ValueError("Invalid probe timing")
+-            rows[counts].append((*times, peaks))
+-    if not rows:
+-        raise ValueError("No measured eta layout fits the GPU budgets")
+-    trials = []
+-    for counts, samples in rows.items():
+-        wall, f, r, peaks = zip(*samples)
+-        trials.append(EtaTrial(counts, wall, median(f), median(r), tuple(map(max, zip(*peaks)))))
+-    trials.sort(key=lambda t: (t.median_s, max(p / c for p, c in zip(t.peaks, caps)), t.counts))
+-    best = trials[0]
+-    base = static_operator_counts(n, len(caps))
+-    for trial in trials:
+-        if trial.counts == base and best.median_s >= (1 - min_gain) * trial.median_s:
+-            best = trial
+-            break
+-    return EtaPlan(best.counts, "measured", tuple(trials), tuple(excluded), perf_counter() - start, key)
++def _options(strategy, policy):
++    if strategy not in ("sweep", "frontier", "race") or policy not in ("reserved", "working_set"):
++        raise ValueError("Unknown ETA search strategy or memory policy")
++
++
++def _probe_capacity(settings):
++    import torch
++    from .eta_calibration import _gpu_ids
++
++    return tuple(torch.cuda.mem_get_info(i)[0] for i in _gpu_ids(settings))
+ 
+ 
+ def plan_eta_schedule(
+@@ -204,8 +195,28 @@
+     min_gain=0.01,
+     probe=None,
+     runtime_key=None,
++    strategy="sweep",
++    memory_policy="reserved",
++    max_peer_extra=2,
++    headroom_fraction=0.01,
++    screen_probe=None,
++    available_bytes=None,
++    finalists=2,
++    max_alloc_retries=0,
+ ):
+     """Plan before solving. Pass plan.operator_counts to flow_imb_memory_pipeline.
++
++    strategy="frontier" benchmarks representatives for distinct peer widths
++    at production stride, including a balanced control and bounded neighbors.
++    strategy="race" screens load-balancing candidates on a short grid and
++    compares the best challenger and the balanced control at production
++    stride. Set finalists=1 to check feasibility of the short-grid winner
++    only, or raise it for additional production-stride measurements.
++    "sweep" retains the original all-candidate benchmark.
++    memory_policy="working_set" explicitly applies
++    the byte budgets to live allocations, checks additional reservations
++    against free memory and caps per-device allocation retries. The default
++    "reserved" preserves the existing hard allocator budget.
+ 
+     Explicit operator_counts win. A compatible cache hit runs no probes.
+     Otherwise measure complete bidirectional intervals, alternating order.
+@@ -222,25 +233,44 @@
+         _gpu_ids(settings)
+     ) != g:
+         raise ValueError("GPU ids must be distinct and match the budgets")
++    _options(strategy, memory_policy)
++    details = dict(strategy=strategy, memory_policy=memory_policy)
+     if settings.get("operator_counts") is not None:
+-        return EtaPlan(static_operator_counts(n, g, settings["operator_counts"]), "manual")
++        return EtaPlan(static_operator_counts(n, g, settings["operator_counts"]), "manual", **details)
+     repeats = _integer(repeats, 1, "repeats")
+     limit = _integer(max_candidates, 0, "max_candidates")
+     if isinstance(min_gain, bool) or not 0 <= min_gain < 1:
+         raise ValueError("min_gain must be in [0,1)")
+     if intervals is not None:
+         intervals = _integer(intervals, 1, "intervals")
++    finalists = _integer(finalists, 1, "finalists")
++    max_alloc_retries = _integer(max_alloc_retries, 0, "max_alloc_retries")
++    extra = _integer(max_peer_extra, 0, "max_peer_extra")
++    if isinstance(headroom_fraction, bool) or not 0 <= headroom_fraction < 1:
++        raise ValueError("headroom_fraction must be in [0,1)")
+     candidates = eta_candidates(
+-        n, gpu_memory_budget_bytes=caps, rank_costs=rank_costs, max_candidates=max(1, limit)
++        n,
++        gpu_memory_budget_bytes=caps,
++        rank_costs=rank_costs,
++        max_candidates=max(1, limit),
++        strategy=strategy,
++        memory_policy=memory_policy if limit and g > 1 else "reserved",
++        max_peer_extra=extra,
+     )
++
+     if g == 1:
+-        return EtaPlan(candidates[0], "single")
++        return EtaPlan(candidates[0], "single", **details)
+     key = ""
+     if limit == 0:
+-        return EtaPlan(candidates[0], "model" if rank_costs is not None else "balanced")
++        return EtaPlan(candidates[0], "model" if rank_costs is not None else "balanced", **details)
++    custom = probe is not None
++    if screen_probe is not None and (not custom or strategy != "race"):
++        raise ValueError("screen_probe requires a custom probe with strategy='race'")
++    if custom and strategy == "race" and screen_probe is None:
++        raise ValueError("Race requires a separate screen_probe for custom measurements")
+     if cache_path is not None:
+         if runtime_key is None:
+-            if probe is not None:
++            if custom:
+                 raise ValueError("Custom probes require a runtime_key for cache reuse")
+             from .eta_calibration import eta_runtime_key
+ 
+@@ -256,17 +286,99 @@
+             candidates=candidates,
+             repeats=repeats,
+             budgets=caps,
++            version=3,
++            strategy=strategy,
++            policy=memory_policy,
++            headroom=headroom_fraction,
++            finalists=finalists,
++            max_alloc_retries=max_alloc_retries,
+         )
+         key = plan_key(n, devices, context, runtime=runtime, source=source)
+-        cached = load_plan(cache_path, key, caps)
++        capacity = caps
++        if memory_policy == "working_set":
++            if custom and available_bytes is None:
++                raise ValueError("Custom working_set caching requires current available_bytes")
++            free = _budgets(n, available_bytes) if custom else _probe_capacity(settings)
++            if len(free) != g:
++                raise ValueError("Need current free memory for every rank")
++            capacity = usable_bytes(free, headroom_fraction)
++        cached = load_plan(cache_path, key, capacity) if min(capacity) > 0 else None
+         if cached in candidates:
+-            return EtaPlan(cached, "cache", cache_key=key)
+-    if probe is None:
++            return EtaPlan(cached, "cache", cache_key=key, strategy=strategy, memory_policy=memory_policy)
++
++    start = perf_counter()
++    race = strategy == "race"
++    if not custom:
+         from .eta_calibration import make_eta_probe
+ 
+-        probe = make_eta_probe(n, model, settings, intervals=intervals)
+-    plan = _evaluate(n, candidates, caps, probe, repeats, min_gain, key)
++        if strategy in ("frontier", "race"):
++            stride = _integer(settings.get("ckpt_step"), 1, "ckpt_step")
++            if race:
++                small = min(4, stride)
++                length = min(2 * small + 1, intervals if intervals is not None else 2 * small + 1)
++                screen_probe = make_eta_probe(
++                    n, model, dict(settings, ckpt_step=small), intervals=length, warmup_intervals=1
++                )
++            # Include full slots and the K+1-point first segment.
++            slots = settings.get("segment_slots")
++            slots = 2 if slots is None else _integer(slots, 1, "segment_slots")
++            probe = make_eta_probe(
++                n,
++                model,
++                settings,
++                intervals=intervals or max(2, slots) * stride,
++                warmup_intervals=0 if race else 1,
++            )
++        else:
++            probe = make_eta_probe(n, model, settings, intervals=intervals)
++
++    def measure(layouts, func, rounds, **options):
++        return measure_trials(
++            n,
++            layouts,
++            caps,
++            func,
++            rounds,
++            min_gain,
++            memory_policy,
++            headroom_fraction,
++            max_alloc_retries=max_alloc_retries,
++            **options,
++        )
++
++    screening = ()
++    if not race:
++        trials, excluded = measure(candidates, probe, repeats)
++    else:
++        screening, excluded = measure(candidates, screen_probe, repeats, screen=True)
++        order = [t.counts for t in screening]
++        base = static_operator_counts(n, g)
++        if finalists > 1 and base in order and order[0] != base:
++            order.remove(base)
++            order.insert(1, base)
++        trials, failures = measure(order, probe, 1, finalists=finalists)
++        excluded += failures
++    if not trials:
++        raise ValueError(f"No measured eta layout fits the GPU budgets: {excluded}")
++    winner = trials[0]
++    plan = EtaPlan(
++        winner.counts,
++        "measured",
++        trials,
++        excluded,
++        perf_counter() - start,
++        key,
++        screening,
++        strategy,
++        memory_policy,
++    )
+     if cache_path is not None:
+-        winner = next(x for x in plan.trials if x.counts == plan.operator_counts)
+-        save_plan(cache_path, key, winner.counts, winner.peaks)
++        # Working-set cache entries charge only additional driver bytes.
++        # The active cap, candidate set and memory policy are part of key.
++        peaks = (
++            tuple(max(1, v) for v in winner.additional_reserved)
++            if memory_policy == "working_set"
++            else winner.peaks
++        )
++        save_plan(cache_path, key, winner.counts, peaks)
+     return plan
+--- a/flow_imb_optimized/tests/test_eta_calibration.py
++++ b/flow_imb_optimized/tests/test_eta_calibration.py
+@@ -9,6 +9,16 @@
+ import torch
+ 
+ from flow_imb_optimized import eta_calibration as calibration
++
++
++def _gpu():
++    gpu = MagicMock(OutOfMemoryError=torch.cuda.OutOfMemoryError)
++    gpu.max_memory_reserved.side_effect = lambda i: (i + 1) * 1000
++    gpu.max_memory_allocated.side_effect = lambda i: (i + 1) * 800
++    gpu.memory_reserved.side_effect = lambda i: (i + 1) * 50
++    gpu.mem_get_info.side_effect = lambda i: (9000 - i, 12000)
++    gpu.memory_stats.side_effect = lambda i: {'num_alloc_retries': i}
++    return gpu
+ 
+ 
+ def _result(counts):
+@@ -33,8 +43,7 @@
+ 
+     def test_bounded_warmup_ordered_peaks_and_timing(self):
+         settings, model = deepcopy(self.settings), deepcopy(self.model)
+-        gpu = MagicMock()
+-        gpu.max_memory_reserved.side_effect = lambda i: (i + 1) * 1000
++        gpu = _gpu()
+         probe = calibration.make_eta_probe(25, self.model, self.settings)
+         with patch('flow_imb_optimized.pipeline.flow_imb_memory_pipeline') as solve, \
+                 patch.object(torch, 'cuda', gpu), patch.object(calibration.gc, 'collect'), \
+@@ -51,14 +60,60 @@
+         self.assertEqual(len({s['work_key'] for s in samples}), 1)
+         for sample in samples:
+             self.assertEqual(sample['peak_bytes'], (4000, 2000))
++            self.assertEqual(sample['allocated_bytes'], (3200, 1600))
++            self.assertEqual(sample['free_bytes'], (8997, 8999))
++            self.assertEqual(sample['initial_reserved_bytes'], (200, 100))
++            self.assertEqual(sample['retry_counts'], (0, 0))
++            self.assertEqual(sample['graph_fallbacks'], 0)
+             self.assertAlmostEqual(sample['wall_s'], .7)
+             self.assertEqual((sample['forward_s'], sample['reverse_s']), (.2, .4))
+         self.assertEqual(self.settings, settings)
+         self.assertEqual(self.model, model)
+ 
++    def test_retry_and_graph_counters_exclude_warmup_and_prior_samples(self):
++        gpu = _gpu()
++        retries = {3: 9, 1: 11}
++        graphs = {'forward': {'fallbacks': 2}, 'reverse': {'fallbacks': 5}}
++        gpu.memory_stats.side_effect = lambda i: {'num_alloc_retries': retries[i]}
++        increments = iter([(7, 9, 1, 1), (3, 1, 1, 1), (0, 2, 0, 0)])
++
++        def solve(n, model, **params):
++            a, b, f, r = next(increments)
++            retries[3] += a
++            retries[1] += b
++            graphs['forward']['fallbacks'] += f
++            graphs['reverse']['fallbacks'] += r
++            return _result(params['operator_counts'])
++
++        with patch('flow_imb_optimized.pipeline.flow_imb_memory_pipeline', side_effect=solve) as run, \
++                patch('flow_imb_optimized.h_stage_graph.stats', side_effect=lambda: deepcopy(graphs)), \
++                patch.object(torch, 'cuda', gpu), patch.object(calibration.gc, 'collect'):
++            probe = calibration.make_eta_probe(25, self.model, self.settings, warmup_intervals=2)
++            first = probe((11, 14))
++            second = probe((11, 14))
++        self.assertEqual([c.kwargs['qmax'] for c in run.call_args_list], [3, 82, 82])
++        self.assertEqual((first['retry_counts'], first['graph_fallbacks']), ((3, 1), 2))
++        self.assertEqual((second['retry_counts'], second['graph_fallbacks']), ((0, 2), 0))
++        self.assertEqual(first['work_key'], second['work_key'])
++
++    def test_no_warmup_still_measures_and_cleans(self):
++        gpu = _gpu()
++        with patch('flow_imb_optimized.pipeline.flow_imb_memory_pipeline',
++                   return_value=_result((11, 14))) as solve, \
++                patch.object(torch, 'cuda', gpu), patch.object(calibration.gc, 'collect'):
++            probe = calibration.make_eta_probe(25, self.model, self.settings, warmup_intervals=0)
++            sample = probe((11, 14))
++        solve.assert_called_once()
++        self.assertEqual(solve.call_args.kwargs['qmax'], 82)
++        self.assertEqual(gpu.empty_cache.call_count, 4)
++        self.assertEqual(gpu.reset_peak_memory_stats.call_args_list, [call(3), call(1)])
++        self.assertEqual(sample['free_bytes'], (8997, 8999))
++        for value in (True, -1, .5, None):
++            with self.subTest(warmup=value), self.assertRaises(ValueError):
++                calibration.make_eta_probe(25, self.model, self.settings, warmup_intervals=value)
++
+     def test_no_reserved_blocks_bias_the_next_startup_check(self):
+-        gpu = MagicMock()
+-        gpu.max_memory_reserved.return_value = 1024
++        gpu = _gpu()
+         cached = {3, 1}
+         active = []
+ 
+@@ -73,17 +128,36 @@
+             cached.update((3, 1))
+             return _result(kwargs['operator_counts'])
+ 
++        def free_memory(device):
++            self.assertFalse(cached, 'measure free memory after cleanup and before solving')
++            return 9000 - device, 12000
++
+         gpu.device.side_effect = context
+         gpu.empty_cache.side_effect = lambda: cached.discard(active[-1])
++        gpu.mem_get_info.side_effect = free_memory
+         with patch('flow_imb_optimized.pipeline.flow_imb_memory_pipeline', side_effect=solve), \
+                 patch.object(torch, 'cuda', gpu), patch.object(calibration.gc, 'collect'):
+             probe = calibration.make_eta_probe(25, self.model, self.settings)
+             for counts in ((11, 14), (10, 15), (11, 14)):
+                 probe(counts)
+                 self.assertFalse(cached)
++        self.assertEqual(gpu.mem_get_info.call_args_list, [call(3), call(1)] * 3)
++
++    def test_only_specific_static_gpu_preflight_failure_is_recoverable(self):
++        message = ('Static reverse buffers exceed the GPU budget measured at startup; '
++                   'select smaller checkpoint spans or fewer slots before running')
++        gpu = _gpu()
++        with patch('flow_imb_optimized.pipeline.flow_imb_memory_pipeline',
++                   side_effect=[ValueError(message), ValueError('Invalid GPU budget')]), \
++                patch.object(torch, 'cuda', gpu), patch.object(calibration.gc, 'collect'):
++            probe = calibration.make_eta_probe(25, self.model, self.settings, warmup_intervals=0)
++            self.assertIsNone(probe((11, 14)))
++            self.assertEqual(gpu.empty_cache.call_count, 4)
++            with self.assertRaisesRegex(ValueError, 'Invalid GPU budget'):
++                probe((12, 13))
+ 
+     def test_wrapped_cuda_oom_but_not_other_worker_errors(self):
+-        gpu = MagicMock(OutOfMemoryError=torch.cuda.OutOfMemoryError)
++        gpu = _gpu()
+         with patch.object(torch, 'cuda', gpu), patch.object(calibration.gc, 'collect'):
+             for cause in (torch.cuda.OutOfMemoryError('CUDA allocator'), ValueError('invalid')):
+                 exc = RuntimeError('worker failed')
+@@ -102,14 +176,14 @@
+             probe = calibration.make_eta_probe(25, self.model, settings, intervals=limit)
+             with patch('flow_imb_optimized.pipeline.flow_imb_memory_pipeline',
+                        return_value=_result((13, 12))) as solve, \
+-                    patch.object(torch, 'cuda', MagicMock()), patch.object(calibration.gc, 'collect'):
++                    patch.object(torch, 'cuda', _gpu()), patch.object(calibration.gc, 'collect'):
+                 probe((13, 12))
+             for invocation in solve.call_args_list:
+                 self.assertEqual(invocation.kwargs['dl_list'], settings['dl_list'])
+                 self.assertEqual(invocation.kwargs['qmax'], expected)
+ 
+     def test_only_cuda_oom_is_recoverable(self):
+-        gpu = MagicMock(OutOfMemoryError=torch.cuda.OutOfMemoryError)
++        gpu = _gpu()
+         for failure in (torch.cuda.OutOfMemoryError('allocation failed'),
+                         RuntimeError('CUDA out of memory'), MemoryError(), ValueError('bad model')):
+             with self.subTest(failure=type(failure)), \
+--- /dev/null
++++ b/flow_imb_optimized/tests/test_eta_race.py
+@@ -0,0 +1,264 @@
++"""CPU-only race tests with synthetic per-rank memory telemetry."""
++
++from math import inf, nan
++from pathlib import Path
++from tempfile import TemporaryDirectory
++import unittest
++
++from flow_imb_optimized import eta_candidates, plan_eta_schedule
++
++
++class EtaRaceTests(unittest.TestCase):
++    base = (4, 4)
++    fast = (3, 5)
++    caps = (80, 100)
++
++    def sample(self, counts, *, key="full-grid", detailed=True, **overrides):
++        seconds = {self.fast: 1, self.base: 10}.get(counts, 20)
++        sample = dict(
++            wall_s=seconds,
++            forward_s=seconds / 4,
++            reverse_s=seconds * 3 / 4,
++            work_key=key,
++            peak_bytes=(90 if counts == self.fast else 80, 100),
++        )
++        if detailed:
++            sample.update(
++                allocated_bytes=(80, 85),
++                free_bytes=(120, 150),
++                retry_counts=(0, 0),
++                graph_fallbacks=0,
++            )
++        sample.update(overrides)
++        return sample
++
++    def screen(self, counts):
++        return self.sample(counts, key="short-grid", peak_bytes=(80, 100))
++
++    def plan(self, **overrides):
++        options = dict(
++            gpu_memory_budget_bytes=self.caps,
++            strategy="race",
++            memory_policy="working_set",
++            headroom_fraction=0.1,
++            screen_probe=self.screen,
++            probe=self.sample,
++        )
++        options.update(overrides)
++        return plan_eta_schedule(8, {}, dict(gpu_ids=[0, 1]), **options)
++
++    def test_reserved_budget_and_legacy_probes(self):
++        def legacy(counts):
++            return self.sample(counts, detailed=False)
++
++        for probe in (legacy, self.sample):
++            with self.subTest(probe=probe):
++                result = self.plan(memory_policy="reserved", probe=probe, screen_probe=probe)
++                self.assertEqual(result.operator_counts, self.base)
++                self.assertIn((self.fast, "memory"), result.excluded)
++        with self.assertRaises(ValueError):
++            self.plan(probe=legacy)
++
++    def test_working_set_can_fit_despite_a_larger_reservation(self):
++        plan = self.plan()
++        self.assertEqual(plan.operator_counts, self.fast)
++        winner = plan.trials[0]
++        self.assertEqual(winner.allocated, (80, 85))
++        self.assertEqual(winner.peaks, (90, 100))
++        self.assertEqual(winner.free, (120, 150))
++        self.assertEqual(winner.retries, (0, 0))
++
++    def test_reserved_only_table_requires_a_real_probe_to_relax_budget(self):
++        tables = ({3: (1, 1, 90)}, {5: (1, 1, 100)})
++        self.assertEqual(self.plan(rank_costs=tables).operator_counts, self.fast)
++        with self.assertRaisesRegex(ValueError, "No feasible"):
++            self.plan(rank_costs=tables, max_candidates=0)
++
++    def test_failed_full_grid_verification_promotes_next_candidate(self):
++        failures = {
++            "oom": None,
++            "allocated": dict(allocated_bytes=(81, 85)),
++            "headroom": dict(free_bytes=(99, 150)),
++            "allocator_retry": dict(retry_counts=(0, 1)),
++        }
++        for reason, updates in failures.items():
++
++            def verify(counts, updates=updates):
++                if counts != self.fast:
++                    return self.sample(counts)
++                return None if updates is None else self.sample(counts, **updates)
++
++            with self.subTest(reason=reason):
++                result = self.plan(probe=verify)
++                self.assertIn((self.fast, reason), result.excluded)
++                self.assertEqual(result.operator_counts, self.base)
++                self.assertNotIn(self.fast, [x.counts for x in result.trials])
++
++    def test_screen_oom_is_not_promoted_and_all_oom_fails_closed(self):
++        def verify(counts):
++            self.assertNotEqual(counts, self.fast)
++            return self.sample(counts)
++
++        result = self.plan(
++            screen_probe=lambda b: None if b == self.fast else self.screen(b),
++            probe=verify,
++        )
++        self.assertIn((self.fast, "oom"), result.excluded)
++        self.assertEqual(result.operator_counts, self.base)
++        for field in ("screen_probe", "probe"):
++            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "No measured"):
++                self.plan(**{field: lambda b: None})
++
++    def test_cache_checks_reserved_peak_against_current_free_after_headroom(self):
++        def unexpected(counts):
++            self.fail(f"Cache hit should not measure {counts}")
++
++        with TemporaryDirectory() as tmp:
++            cache = dict(
++                cache_path=Path(tmp) / "race.json",
++                runtime_key=(["A", "B"], {"tf32": False}, "source-id"),
++            )
++            cold = self.plan(**cache, available_bytes=(120, 150))
++            self.assertEqual(cold.operator_counts, self.fast)
++            warm = self.plan(
++                **cache, available_bytes=(100, 150), probe=unexpected, screen_probe=unexpected
++            )
++            self.assertEqual((warm.origin, warm.operator_counts), ("cache", self.fast))
++            # Rank 0 now has 89 usable bytes. Its live 80 would still fit,
++            # but the full grid's reserved 90 exceeds the fresh driver cap.
++            reduced = (99, 150)
++            current = self.plan(
++                **cache,
++                available_bytes=reduced,
++                screen_probe=lambda b: dict(self.screen(b), free_bytes=reduced),
++                probe=lambda b: self.sample(b, free_bytes=reduced),
++            )
++            self.assertEqual((current.origin, current.operator_counts), ("measured", self.base))
++            self.assertIn((self.fast, "headroom"), current.excluded)
++            for available in (None, (120,), (120, 150, 150)):
++                with self.subTest(available=available), self.assertRaises(ValueError):
++                    self.plan(**cache, available_bytes=available)
++
++    def test_bad_telemetry_is_an_error_not_an_oom(self):
++        for malformed in (
++            dict(wall_s=nan),
++            dict(forward_s=0),
++            dict(reverse_s=inf),
++            dict(peak_bytes=(80,)),
++            dict(allocated_bytes=(80, 101)),
++            dict(free_bytes=(120, -1)),
++            dict(retry_counts=(0, False)),
++            dict(graph_fallbacks=-1),
++        ):
++            with self.subTest(malformed=malformed), self.assertRaises(ValueError):
++                self.plan(probe=lambda b, malformed=malformed: self.sample(b, **malformed))
++
++    def test_work_must_match_within_each_grid(self):
++        with self.assertRaisesRegex(ValueError, "numerical work"):
++            self.plan(screen_probe=lambda b: self.sample(b, key=str(b)))
++        with self.assertRaisesRegex(ValueError, "numerical work"):
++            self.plan(probe=lambda b: self.sample(b, key=""))
++
++    def test_real_stride_can_overturn_short_ranking(self):
++        calls = []
++
++        def slower(counts):
++            calls.append(counts)
++            return self.sample(counts, wall_s=10.1 if counts == self.fast else 10.0)
++
++        result = self.plan(probe=slower)
++        self.assertEqual(result.screening[0].counts, self.fast)
++        self.assertEqual(result.operator_counts, self.base)
++        self.assertEqual(calls, [self.fast, self.base])
++        self.assertEqual(len(result.trials), 2)
++        self.assertEqual(self.plan(probe=slower, finalists=1).operator_counts, self.fast)
++        with self.assertRaisesRegex(ValueError, "numerical work"):
++            self.plan(probe=lambda b: self.sample(b, key=str(b)))
++
++    def test_only_real_stride_determines_allocator_pressure(self):
++        plan = self.plan(
++            screen_probe=lambda b: self.sample(b, free_bytes=(1, 1), retry_counts=(9, 9)),
++            probe=lambda b: self.sample(
++                b, initial_reserved_bytes=(19, 10), free_bytes=(80, 100), retry_counts=(1, 0)
++            ),
++            max_alloc_retries=1,
++        )
++        self.assertEqual(plan.operator_counts, self.fast)
++        self.assertEqual(plan.trials[0].additional_reserved, (71, 90))
++        with self.assertRaisesRegex(ValueError, "Starting reservation"):
++            self.plan(probe=lambda b: self.sample(b, initial_reserved_bytes=(110, 10)))
++
++    def test_initial_reservations_not_double_charged_on_cache_hit(self):
++        with TemporaryDirectory() as tmp:
++            cache = dict(
++                cache_path=Path(tmp) / "warm.json",
++                runtime_key=(["A", "B"], {"tf32": False}, "source"),
++                available_bytes=(80, 100),
++            )
++            cold = self.plan(
++                **cache,
++                probe=lambda b: self.sample(b, initial_reserved_bytes=(19, 10), free_bytes=(80, 100)),
++            )
++            warm = self.plan(**cache, probe=lambda b: self.fail("cache miss"))
++            self.assertEqual((cold.operator_counts, warm.origin), (self.fast, "cache"))
++            changed = self.plan(**cache, finalists=1)
++            self.assertNotEqual(changed.cache_key, cold.cache_key)
++
++    def test_production_frontier_skips_short_grid(self):
++        probes = []
++
++        def mark(b):
++            probes.append(b)
++            return self.sample(b)
++
++        chosen = self.plan(
++            strategy="frontier", screen_probe=None, probe=mark, repeats=1, max_candidates=2
++        )
++        self.assertEqual(probes, [self.base, self.fast])
++        self.assertFalse(chosen.screening)
++        self.assertEqual(chosen.operator_counts, self.fast)
++        options = dict(strategy="frontier", gpu_memory_budget_bytes=[40] * 4, max_candidates=3)
++        self.assertEqual(
++            eta_candidates(64, **options), ((16, 16, 16, 16), (13, 17, 17, 17), (10, 18, 18, 18))
++        )
++        self.assertEqual(
++            eta_candidates(49, **options), ((13, 12, 12, 12), (10, 13, 13, 13), (7, 14, 14, 14))
++        )
++        shapes = eta_candidates(64, **dict(options, max_candidates=5, max_peer_extra=1))
++        self.assertIn((14, 16, 17, 17), shapes)
++        self.assertLessEqual(max(max(b[1:]) for b in shapes), 17)
++
++    def test_multislot_grid_and_short_warmup(self):
++        from unittest.mock import patch
++
++        def factory(n, model, settings, **options):
++            return self.screen if settings["ckpt_step"] == 4 else self.sample
++
++        with patch("flow_imb_optimized.eta_calibration.make_eta_probe", side_effect=factory) as create:
++            plan_eta_schedule(
++                8,
++                {},
++                dict(gpu_ids=[0, 1], ckpt_step=30, segment_slots=3),
++                strategy="race",
++                gpu_memory_budget_bytes=self.caps,
++                memory_policy="working_set",
++            )
++            self.assertEqual([c.kwargs["intervals"] for c in create.call_args_list], [9, 90])
++
++    def test_invalid_custom_probe_configuration(self):
++        for options in (
++            dict(screen_probe=None),
++            dict(strategy="sweep"),
++            dict(strategy="unknown"),
++            dict(finalists=0),
++            dict(max_alloc_retries=-1),
++            dict(memory_policy="unknown"),
++            dict(headroom_fraction=-0.1),
++            dict(headroom_fraction=1),
++        ):
++            with self.subTest(options=options), self.assertRaises(ValueError):
++                self.plan(**options)
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- /dev/null
++++ b/flow_imb_optimized/tests/test_eta_search.py
+@@ -0,0 +1,95 @@
++"""CPU checks for producer-aware search on homogeneous GPUs."""
++
++from itertools import combinations
++import unittest
++
++from flow_imb_optimized._eta_search import owner_frontier, owner_neighbors
++
++
++class OwnerFrontierTests(unittest.TestCase):
++    def test_uneven_split_has_a_free_reduction(self):
++        expected = ((13, 12, 12, 12), (10, 13, 13, 13), (7, 14, 14, 14))
++        self.assertEqual(owner_frontier(49, 4), expected)
++        self.assertEqual(owner_frontier(49, 4, max_peer_extra=0), expected[:2])
++
++    def test_even_split_and_extra_caps(self):
++        expected = ((16, 16, 16, 16), (13, 17, 17, 17), (10, 18, 18, 18))
++        self.assertEqual(owner_frontier(64, 4, max_peer_extra=0), expected[:1])
++        self.assertEqual(owner_frontier(64, 4), expected[:2])
++        self.assertEqual(owner_frontier(64, 4, max_peer_extra=2), expected)
++
++    def test_owner_floor_and_late_peer_remainders(self):
++        self.assertEqual(owner_frontier(49, 1), ((49,),))
++        self.assertEqual(owner_frontier(4, 4), ((1, 1, 1, 1),))
++        self.assertEqual(owner_frontier(6, 4, max_peer_extra=10**8),
++                         ((2, 2, 1, 1), (1, 1, 2, 2)))
++        self.assertEqual(owner_frontier(13, 5), ((3, 3, 3, 2, 2), (1, 3, 3, 3, 3)))
++        self.assertEqual(owner_frontier(5, 2, max_peer_extra=9), ((3, 2), (2, 3), (1, 4)))
++
++    def test_each_omitted_split_is_dominated_in_the_search_window(self):
++        # Any monotone two-phase cost on (owner width, largest peer width)
++        # preserves this coordinate-wise order, including max(F) + max(R).
++        for n in range(2, 14):
++            for cards in range(2, min(n, 6) + 1):
++                limit = (n + cards - 1) // cards
++                for extra in (0, 1, 3):
++                    layouts = owner_frontier(n, cards, max_peer_extra=extra)
++                    self.assertEqual(len(layouts), len(set(layouts)))
++                    self.assertEqual(layouts[0][0], limit)
++                    for index, row in enumerate(layouts):
++                        self.assertEqual((len(row), sum(row)), (cards, n))
++                        self.assertGreaterEqual(min(row), 1)
++                        self.assertLessEqual(max(row[1:]), limit + extra)
++                        self.assertLessEqual(max(row[1:]) - min(row[1:]), 1)
++                        if index:
++                            self.assertLess(row[0], layouts[index - 1][0])
++                            self.assertEqual(row[1:], tuple(sorted(row[1:])))
++                    for cuts in combinations(range(1, n), cards - 1):
++                        widths = tuple(b - a for a, b in zip((0, *cuts), (*cuts, n)))
++                        largest = max(widths[1:])
++                        if widths[0] <= limit and largest <= limit + extra:
++                            self.assertTrue(
++                                any(row[0] <= widths[0] and max(row[1:]) <= largest
++                                    for row in layouts),
++                                (widths, layouts),
++                            )
++
++    def test_nonmonotone_owner_can_favor_a_skipped_neighbor(self):
++        def seconds(row):
++            return max({1: 8, 2: 1, 3: 7}[row[0]], *row[1:])
++
++        layouts = owner_frontier(9, 3)
++        neighbor = (2, 3, 4)
++        self.assertIn(neighbor, owner_neighbors(9, layouts[-1]))
++        self.assertLess(seconds(neighbor), min(map(seconds, layouts)))
++
++    def test_invalid_frontier_inputs(self):
++        for args in [(0, 1, 1), (5, 0, 1), (3, 4, 1), (3, 2, -1),
++                     (True, 1, 0), (5, 2.0, 0), (5, 2, False), (5, 2, 1.5)]:
++            with self.subTest(args=args), self.assertRaises(ValueError):
++                owner_frontier(*args[:2], max_peer_extra=args[2])
++
++
++class OwnerNeighborTests(unittest.TestCase):
++    def test_neighbors_rebalance_all_peers(self):
++        expected = ((9, 13, 13, 14), (11, 12, 13, 13))
++        self.assertEqual(owner_neighbors(49, (10, 13, 13, 13)), expected)
++        self.assertEqual(owner_neighbors(49, [10, 11, 16, 12]), expected)
++
++    def test_owner_boundaries_and_single_card(self):
++        self.assertEqual(owner_neighbors(49, (13, 12, 12, 12)), ((12, 12, 12, 13),))
++        self.assertEqual(owner_neighbors(6, (1, 1, 2, 2)), ((2, 1, 1, 2),))
++        self.assertEqual(owner_neighbors(4, (1, 1, 1, 1)), ())
++        self.assertEqual(owner_neighbors(49, (49,)), ())
++
++    def test_invalid_neighbor_inputs(self):
++        for counts in [None, (), 4, {1, 3}, {1: 3, 3: 1}, [1, 2], (0, 4),
++                       (True, 3), (1.0, 3), (1, 1, 1, 1, 1)]:
++            with self.subTest(counts=counts), self.assertRaises(ValueError):
++                owner_neighbors(4, counts)
++        with self.assertRaises(ValueError):
++            owner_neighbors(2.0, [1, 1])
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -1,0 +1,12 @@
+--- a/flow_imb_optimized/eta_pipeline.py
++++ b/flow_imb_optimized/eta_pipeline.py
+@@ -140,6 +140,9 @@
+                 first = operator_states[rank][0]
+                 pack = (first.is_cuda and first.dtype == torch.float32 and first.shape[1:] == (49, 49)
+                         and first.shape[0] in SHARD_WIDTHS)
++                # O2 can be a view into the entire previous O2/O4 endpoint.
++                # Retaining it across the packet loop pins both O4 components.
++                del first
+             workspace = ReplayWorkspace(pack_components=pack)
+             while True:
+                 packet = _receive(inbox, self.stop)
