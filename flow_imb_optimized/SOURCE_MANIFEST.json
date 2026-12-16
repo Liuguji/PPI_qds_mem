@@ -1,0 +1,49 @@
+{
+  "description": "Frozen input sources before adding independent optimization switches",
+  "sources": {
+    "checkpoint_compression.py": {
+      "source": "flow_imb_memory_study/checkpoint_compression.py",
+      "sha256": "c60960c3bb6ea539200477001a4478b8f0d27d322fc9a4e1c63fd04b6f28a05e"
+    },
+    "forward_snapshot.py": {
+      "source": "flow_imb_memory_study/forward_snapshot.py",
+      "sha256": "64246c5b15ef1fd71a6c37066759ce0d1a1c61ba2090622cb4bf66edda2b7ee9"
+    },
+    "memory_pipeline_devices.py": {
+      "source": "flow_imb_memory_study/memory_pipeline_devices.py",
+      "sha256": "dc56fae3f12223516aba61c0b3de3fe55e96fe545bb3e5bdbfafad6cd5e779f7"
+    },
+    "memory_pipeline_scheduling.py": {
+      "source": "flow_imb_memory_study/memory_pipeline_scheduling.py",
+      "sha256": "9d0f8e0b30851923919572724b61b887f504cd7653cd14ab205f5f82d13716d9"
+    },
+    "operators.py": {
+      "source": "flow_imb_memory_study/operators.py",
+      "sha256": "28951d99ae33a3bf4952f4fd5085a4a2cb13721fc7057883be097c2019128981"
+    },
+    "pipeline.py": {
+      "source": "flow_imb_memory_study/pipeline.py",
+      "sha256": "8c66a8d823b97a2d07cf2a23c05f164766482fda5b296026207e57560bbc0b36"
+    },
+    "rhs_kernels.py": {
+      "source": "flow_imb_memory_study/rhs_kernels.py",
+      "sha256": "fec9c5b8fc75d1ba34498cbaba45dea97b3907d99fff3cb604ee732be6d11166"
+    },
+    "rhs_triton.py": {
+      "source": "flow_imb_memory_study/rhs_triton.py",
+      "sha256": "74e65fa4e4adde1d421d6f5a64f2b1066beaa214febd84cb96e8bdbcbab95f3e"
+    },
+    "torch_flow.py": {
+      "source": "flow_imb_memory_study/torch_flow.py",
+      "sha256": "dee2b407784262099bacc5c01933a0dcb8a4539ca326ebcf6c877e4b51faef9a"
+    },
+    "ode_lowmem.py": {
+      "source": "flow_imb_memory_study/ode_lowmem.py",
+      "sha256": "8a55484d25d12ff4953382d6f9428cf60641781b75fe3693016dc27a49499f9e"
+    },
+    "SOURCE_NOTICE.txt": {
+      "source": "flow_imb_memory_study/SOURCE_NOTICE.txt",
+      "sha256": "eb24040555bf279b5d89ae5584666fcc62d473c1976e80466e755628270a35e2"
+    }
+  }
+}
