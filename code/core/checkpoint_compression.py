@@ -1,6 +1,6 @@
 """Bounded CPU checkpoint storage for the experimental Torch flow pipeline.
 
-H2 stays dense. H4 is stored dense, as flat-index COO, or randomized low-rank
+H2 stays dense. H4 is stored dense, as flat or sliced COO, or randomized low-rank
 factors. Encoding never changes the live flow state. All lossy candidates are
 reconstructed and checked elementwise before they can replace a dense record.
 """
@@ -29,20 +29,56 @@ class CompressionOptions:
     niter: int = 1
     min_savings: float = 0.05
     seed: int = 42
+    coo_encoding: str = 'flat'
+    phase_aware: bool = False
+    early_late_sparse_threshold: float = 0.15
+    rsvd_cooldown_steps: int = 8
 
     def __post_init__(self):
         if self.mode not in ('dense', 'coo', 'rsvd', 'auto'):
             raise ValueError('checkpoint_compression must be dense, coo, rsvd, or auto')
+        if self.coo_encoding not in ('flat', 'sliced'):
+            raise ValueError('coo_encoding must be flat or sliced')
+        if not isinstance(self.phase_aware, bool):
+            raise ValueError('phase_aware must be a boolean')
         for name in ('coo_eps', 'atol', 'rtol'):
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f'compression {name} must be finite and nonnegative')
-        for name, minimum in (('max_rank', 1), ('oversample', 0), ('niter', 0), ('seed', 0)):
+        for name, minimum in (('max_rank', 1), ('oversample', 0), ('niter', 0), ('seed', 0),
+                              ('rsvd_cooldown_steps', 0)):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
                 raise ValueError(f'compression {name} must be an integer >= {minimum}')
         if not math.isfinite(self.min_savings) or not 0 <= self.min_savings < 1:
             raise ValueError('compression min_savings must be in [0, 1)')
+        if not 0 <= self.early_late_sparse_threshold <= 1:
+            raise ValueError('compression early_late_sparse_threshold must be in [0, 1]')
+
+
+@dataclass
+class PhaseCompressionState:
+    """Density history and successful rank for one ordered checkpoint stream."""
+
+    phase: str = 'early'
+    prev_density: float = 0.0
+    peak_density: float = 0.0
+    r_hint: int = 8
+    rsvd_cooldown: int = 0
+    steps_seen: int = 0
+
+    def update_phase(self, density):
+        self.steps_seen += 1
+        self.peak_density = max(self.peak_density, density)
+        if self.phase == 'early' and density >= 0.05:
+            self.phase = 'mid'
+        elif (self.phase == 'mid' and self.peak_density > 0.05
+              and density < 0.75 * self.peak_density and density <= self.prev_density):
+            self.phase = 'late'
+        elif self.phase == 'late' and density > max(0.90 * self.peak_density, 0.15):
+            self.phase = 'mid'
+        self.prev_density = density
+        return self.phase
 
 
 @dataclass(frozen=True)
@@ -89,6 +125,19 @@ def decode_checkpoint(record):
         h4 = torch.zeros((record.n,) * 4, dtype=h2.dtype, device=h2.device)
         h4.view(-1)[indices.long()] = values
         return h2, h4
+    if record.kind == 'coo_sliced':
+        slice_ptr, coords, values = payload
+        n = record.n
+        counts = slice_ptr[1:] - slice_ptr[:-1]
+        # The known output size avoids synchronizing CUDA to read the sum.
+        rows = torch.repeat_interleave(counts, output_size=values.numel())
+        if coords.ndim == 1:
+            cols = (coords >> 4).int() * n + (coords & 15)
+        else:
+            cols = coords[:, 0].int() * n + coords[:, 1]
+        h4 = torch.zeros((n * n, n * n), dtype=h2.dtype, device=h2.device)
+        h4[rows, cols] = values
+        return h2, h4.reshape((n,) * 4)
     if record.kind == 'rsvd':
         u, singular, vt, direct, exchange = payload
         h4 = ((u * singular) @ vt).reshape((record.n,) * 4)
@@ -131,7 +180,7 @@ def _select_smallest(dense, candidates):
     reports = [dict(method='dense', evaluated=True, accepted=True, bytes=dense.nbytes,
                     max_scaled_error=0.0, reason='')]
     for method, packet, seconds in candidates:
-        accepted = packet.kind == method
+        accepted = packet.kind == method or (method == 'coo' and packet.kind == 'coo_sliced')
         reports.append(dict(method=method, evaluated=True, accepted=accepted,
                             bytes=packet.nbytes if accepted else None,
                             max_scaled_error=packet.max_scaled_error if accepted else None,
@@ -144,13 +193,89 @@ def _select_smallest(dense, candidates):
                    candidates=tuple(reports))
 
 
-def encode_checkpoint(h2, h4, step, options):
+def _coo_payload(dense, options, limit):
+    """Build the smaller allowed index layout, including the slice table cost."""
+    h2, h4 = dense.tensors
+    n, d = dense.n, dense.n ** 2
+    idx = torch.arange(n, device=h4.device)
+    keep = (h4.abs() >= options.coo_eps) & (h4 != 0)
+    for key in ((idx[:, None], idx[:, None], idx[None, :], idx[None, :]),
+                (idx[:, None], idx[None, :], idx[None, :], idx[:, None])):
+        keep[key] = h4[key] != 0
+    count = int(keep.sum())
+    density = count / h4.numel()
+    index_bytes = 4 if h4.numel() <= 2**31 else 8
+    header_bytes = 0
+    if options.coo_encoding == 'sliced' and n <= 256 and count < 2**31:
+        coord_bytes = 1 if n <= 16 else 2
+        if 4 * (d + 1) + count * coord_bytes < count * index_bytes:
+            header_bytes = 4 * (d + 1)
+            index_bytes = coord_bytes
+    if 4 * d + header_bytes + count * (4 + index_bytes) > limit:
+        return None, density, index_bytes
+
+    # A single sorted linear index vector locates both coordinates and values.
+    indices = torch.where(keep.reshape(-1))[0]
+    values = h4.reshape(-1)[indices]
+    if not header_bytes:
+        dtype = torch.int32 if index_bytes == 4 else torch.int64
+        packet = replace(dense, kind='coo', tensors=(h2, indices.to(dtype), values))
+    else:
+        counts = keep.reshape(d, d).sum(dim=1, dtype=torch.int32)
+        ptr = torch.zeros(d + 1, dtype=torch.int32, device=h4.device)
+        torch.cumsum(counts, dim=0, out=ptr[1:])
+        cols = (indices % d).int()
+        a, b = (cols // n).byte(), (cols % n).byte()
+        coords = ((a << 4) | b) if n <= 16 else torch.stack((a, b), dim=1)
+        packet = replace(dense, kind='coo_sliced', tensors=(h2, ptr, coords, values))
+    return packet, density, index_bytes
+
+
+def _validate(candidate, original, options):
+    restored = decode_checkpoint(candidate)[1]
+    absolute, scaled, relative = _error_metrics(original, restored, options)
+    if not math.isfinite(scaled) or scaled > 1.0:
+        return None
+    return replace(candidate, max_abs_error=absolute, max_scaled_error=scaled,
+                   relative_fro_error=relative)
+
+
+def _rsvd_candidate(dense, options, limit, state=None):
+    h2, h4 = dense.tensors
+    n, d = dense.n, dense.n ** 2
+    # H2, direct, exchange and r columns of the two factors plus singular values.
+    rank_limit = min(options.max_rank, d, int((limit - 12 * d) // (4 * (2 * d + 1))))
+    if rank_limit < 1:
+        return replace(dense, fallback='rsvd_size')
+    idx = torch.arange(n, device=h4.device)
+    direct = h4[idx[:, None], idx[:, None], idx[None, :], idx[None, :]]
+    exchange = h4[idx[:, None], idx[None, :], idx[None, :], idx[:, None]]
+    zero_mask = not bool(torch.any(h4[idx, :, idx, :])) and not bool(torch.any(h4[:, idx, :, idx]))
+    rank = max(1, min(state.r_hint if state is not None else 8, rank_limit))
+    while True:
+        try:
+            u, singular, vt = _randomized_svd(h4.reshape(d, d), rank, options, dense.step)
+        except torch.linalg.LinAlgError:
+            return replace(dense, fallback='rsvd_factorization_failed')
+        candidate = replace(dense, kind='rsvd', tensors=(
+            h2, u, singular, vt, direct, exchange), zero_fermion_mask=zero_mask)
+        accepted = _validate(candidate, h4, options)
+        if accepted is not None:
+            return accepted
+        if rank == rank_limit:
+            return replace(dense, fallback='rsvd_error_or_rank_limit')
+        rank = min(2 * rank, rank_limit)
+
+
+@torch.no_grad()
+def encode_checkpoint(h2, h4, step, options, *, state=None):
     """Choose a compact, error-checked representation on the input device.
 
     COO and low-rank encodings preserve density/exchange entries exactly.
     Low-rank decoding also preserves the forbidden-index zero mask when the
     input has it. Neither structural preservation nor a local error bound is a
-    replacement for a complete operator roundtrip check.
+    replacement for a complete operator roundtrip check. In phase-aware auto
+    mode, share a PhaseCompressionState across ordered calls for one trajectory.
     """
     n = h2.shape[0]
     if h2.shape != (n, n) or h4.shape != (n,) * 4:
@@ -163,84 +288,65 @@ def encode_checkpoint(h2, h4, step, options):
                        compression_device=str(h2.device))
     if options.mode == 'dense':
         return dense
-    if options.mode == 'auto':
-        # COO is cheap to size/validate. Even rank-one rSVD needs H2, two
-        # protected n*n structure arrays, and (2*n*n+1) factor elements.
-        # If it cannot beat the current candidate by this exact byte bound,
-        # skip its QR/SVD and reconstruction. This never changes the winner.
-        started = time.perf_counter()
-        coo = encode_checkpoint(h2, h4, step, replace(options, mode='coo', min_savings=0.0))
-        candidates = [('coo', coo, time.perf_counter() - started)]
-        best = _select_smallest(dense, candidates)
-        d = n * n
-        rsvd_min_bytes = tensor_bytes((h2,)) + (4 * d + 1) * h4.element_size()
-        if rsvd_min_bytes >= best.nbytes:
-            skipped = dict(method='rsvd', evaluated=False, accepted=False, bytes=None,
-                           lower_bound_bytes=rsvd_min_bytes, max_scaled_error=None,
-                           elapsed_s=0.0, reason='cannot_beat_current_size')
-            return replace(best, candidates=best.candidates + (skipped,))
-        started = time.perf_counter()
-        lowrank = encode_checkpoint(h2, h4, step, replace(options, mode='rsvd', min_savings=0.0))
-        candidates.append(('rsvd', lowrank, time.perf_counter() - started))
-        return _select_smallest(dense, candidates)
-    idx = torch.arange(n, device=h4.device)
+
     limit = dense.nbytes * (1 - options.min_savings)
+    if options.mode == 'rsvd':
+        return _rsvd_candidate(dense, options, limit)
 
-    def accept(candidate):
-        if candidate.nbytes > limit:
-            return None
-        restored = decode_checkpoint(candidate)[1]
-        absolute, scaled, relative = _error_metrics(h4, restored, options)
-        if not math.isfinite(scaled) or scaled > 1.0:
-            return None
-        return replace(candidate, max_abs_error=absolute, max_scaled_error=scaled,
-                       relative_fro_error=relative)
+    started = time.perf_counter()
+    if options.mode == 'auto':
+        limit = dense.nbytes
+    coo, density, index_bytes = _coo_payload(dense, options, limit)
+    if coo is not None:
+        coo = _validate(coo, h4, options)
+    if coo is None:
+        coo = replace(dense, fallback='coo_size_or_error')
+    if options.mode == 'coo':
+        return coo
 
-    with torch.no_grad():
-        if options.mode in ('coo', 'auto'):
-            # Use one flat int32 index per value, not four int64 COO coordinates.
-            keep = h4.abs() >= options.coo_eps
-            keep &= h4 != 0
-            keep[idx[:, None], idx[:, None], idx[None, :], idx[None, :]] |= (
-                h4[idx[:, None], idx[:, None], idx[None, :], idx[None, :]] != 0)
-            keep[idx[:, None], idx[None, :], idx[None, :], idx[:, None]] |= (
-                h4[idx[:, None], idx[None, :], idx[None, :], idx[:, None]] != 0)
-            count = int(keep.sum())
-            index_dtype = torch.int32 if h4.numel() <= 2**31 else torch.int64
-            index_bytes = 4 if index_dtype == torch.int32 else 8
-            if tensor_bytes((h2,)) + count * (4 + index_bytes) <= limit:
-                indices = torch.where(keep.reshape(-1))[0]
-                candidate = replace(dense, kind='coo', tensors=(
-                    h2.detach(), indices.to(index_dtype), h4.reshape(-1)[indices]))
-                accepted = accept(candidate)
-                if accepted is not None:
-                    return accepted
-            del keep
-            if options.mode == 'coo':
-                return replace(dense, fallback='coo_size_or_error')
+    candidates = [('coo', coo, time.perf_counter() - started)]
+    best = _select_smallest(dense, candidates)
+    rsvd_min_bytes = 4 * (5 * n * n + 1)
+    reason = 'cannot_beat_current_size' if rsvd_min_bytes >= best.nbytes else None
+    if options.phase_aware or options.coo_encoding == 'sliced':
+        # Any strictly smaller valid payload can win, even by a few bytes.
+        # Keep the original flat, stateless rank sequence when both are off.
+        limit = best.nbytes - 1
+    if options.phase_aware:
+        if state is None:
+            state = PhaseCompressionState()
+        phase = state.update_phase(density)
+        if not reason and best.kind != 'dense':
+            sparse_threshold = options.early_late_sparse_threshold / (1 + index_bytes / 4)
+            if phase in ('early', 'late') and density < sparse_threshold:
+                reason = 'phase_sparse_fast_path'
+            elif state.rsvd_cooldown > 0:
+                reason = 'rsvd_cooldown'
+        if state.rsvd_cooldown > 0:
+            state.rsvd_cooldown -= 1
+    else:
+        state = None
 
-        d = n * n
-        direct = h4[idx[:, None], idx[:, None], idx[None, :], idx[None, :]].clone()
-        exchange = h4[idx[:, None], idx[None, :], idx[None, :], idx[:, None]].clone()
-        zero_mask = not bool(torch.any(h4[idx, :, idx, :])) and not bool(torch.any(h4[:, idx, :, idx]))
-        # Stop before factor storage becomes larger than the permitted payload.
-        rank_limit = min(options.max_rank, d, int((limit - 12 * d) // (4 * (2 * d + 1))))
-        if rank_limit < 1:
-            return replace(dense, fallback='rsvd_size')
-        rank = min(8, rank_limit)
-        while True:
-            try:
-                u, singular, vt = _randomized_svd(h4.reshape(d, d), rank, options, step)
-            except torch.linalg.LinAlgError:
-                return replace(dense, fallback='rsvd_factorization_failed')
-            candidate = replace(dense, kind='rsvd', tensors=(
-                h2.detach(), u, singular, vt, direct, exchange), zero_fermion_mask=zero_mask)
-            accepted = accept(candidate)
-            if accepted is not None:
-                return accepted
-            if rank == rank_limit:
-                return replace(dense, fallback='rsvd_error_or_rank_limit')
-            rank = min(2 * rank, rank_limit)
+    if reason:
+        skipped = dict(method='rsvd', evaluated=False, accepted=False, bytes=None,
+                       lower_bound_bytes=rsvd_min_bytes, max_scaled_error=None,
+                       elapsed_s=0.0, reason=reason)
+        best = replace(best, candidates=best.candidates + (skipped,))
+    else:
+        started = time.perf_counter()
+        lowrank = _rsvd_candidate(dense, options, limit, state)
+        candidates.append(('rsvd', lowrank, time.perf_counter() - started))
+        if state is not None:
+            if lowrank.kind == 'rsvd':
+                state.r_hint = lowrank.tensors[2].numel()
+                state.rsvd_cooldown = 0
+            else:
+                state.rsvd_cooldown = options.rsvd_cooldown_steps
+        best = _select_smallest(dense, candidates)
+    if state is not None:
+        best = replace(best, candidates=tuple(dict(item, phase=phase, density=density)
+                                              for item in best.candidates))
+    return best
 
 
 class _BackgroundCheckpointPipeline:
@@ -550,6 +656,8 @@ class CheckpointWriter:
         self.gpu_pending = deque()
         self.snapshot_gpu_peak_bytes = 0
         self.background_pipeline = None
+        self.compression_state = PhaseCompressionState() if options.phase_aware else None
+        self._state_lock = threading.Lock()
 
     def __enter__(self):
         return self
@@ -559,7 +667,12 @@ class CheckpointWriter:
 
     def _encode(self, h2, h4, step, options=None):
         started = time.perf_counter()
-        packet = encode_checkpoint(h2, h4, step, options or self.options)
+        options = options or self.options
+        if options.phase_aware and options.mode == 'auto':
+            with self._state_lock:
+                packet = encode_checkpoint(h2, h4, step, options, state=self.compression_state)
+        else:
+            packet = encode_checkpoint(h2, h4, step, options)
         # Scalar error/size checks have completed the relevant encoding kernels.
         return packet, time.perf_counter() - started
 
@@ -678,37 +791,40 @@ class CheckpointWriter:
             self._finish_transfer()
         options = self.options
         placement = self.placement
-        packet = None
         if options.mode == 'dense':
             target = h2.device
         elif placement == 'auto':
-            if options.mode in ('auto', 'coo'):
+            # Preserve the original CPU COO-first policy unless the new
+            # candidate selection is requested. CUDA auto was submitted above.
+            if options.mode == 'coo' or (options.mode == 'auto' and
+                                        not options.phase_aware and options.coo_encoding == 'flat'):
                 packet, seconds = self._encode(h2, h4, step, replace(options, mode='coo'))
                 self.encode_s += seconds
                 if packet.kind == 'coo' or options.mode == 'coo':
-                    target = h2.device
-                else:
-                    packet = None
-            if packet is None:
+                    # A completed packet must not be sent to the CPU encoder again.
+                    self._queue_transfer(packet, None)
+                    return
+                options = replace(options, mode='rsvd')
+            if options.mode == 'rsvd':
                 if self.lowrank_device is None:
                     self._calibrate_lowrank(h2, h4, step)
                 target = self.lowrank_device
-                options = replace(options, mode='rsvd')
+            else:
+                target = h2.device
         else:
             target = {'cpu': torch.device('cpu'), 'gpu': self.source,
                       'recompute': self.recompute}[placement]
 
         cpu_options = options if target.type == 'cpu' and options.mode != 'dense' else None
-        if packet is None:
-            if cpu_options is not None:
-                packet = Checkpoint(int(step), h2.shape[0], 'dense', (h2, h4))
-            else:
-                if target != h2.device:
-                    self.compression_d2d_bytes += tensor_bytes((h2, h4))
-                with torch.no_grad():
-                    a, b = h2.to(target), h4.to(target)
-                    packet, seconds = self._encode(a, b, step, options)
-                self.encode_s += seconds
+        if cpu_options is not None:
+            packet = Checkpoint(int(step), h2.shape[0], 'dense', (h2, h4))
+        else:
+            if target != h2.device:
+                self.compression_d2d_bytes += tensor_bytes((h2, h4))
+            with torch.no_grad():
+                a, b = h2.to(target), h4.to(target)
+                packet, seconds = self._encode(a, b, step, options)
+            self.encode_s += seconds
         self._queue_transfer(packet, cpu_options)
 
     def _queue_transfer(self, packet, cpu_options):

@@ -1,87 +1,94 @@
-# Byte-compiled / optimized / DLL files
+# Python, Numba and test caches
 __pycache__/
 *.py[cod]
 *$py.class
+*.nbc
+*.nbi
+.ipynb_checkpoints/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
 
-# Cython compiled files
-*.so
-*.c
-!dyn_cython.pyx
-*.o
-*.html
+# Builds, packaging and generated Cython files
 build/
-
-# Distribution / packaging
-*.egg-info/
 dist/
 eggs/
 *.egg
+*.egg-info/
+*.so
+*.o
+/code/dyn_cython.c
+/code/core/dyn_cython.c
+/code/core/dyn_cython.html
+/code/core/setup.html
 
-# Virtual environments
+# Local environments and settings
+.venv/
 venv/
 env/
-.venv/
-
-# Jupyter Notebook checkpoints
-.ipynb_checkpoints/
-
-# IDE settings
+.env
+.env.*
+!.env.example
 .idea/
 .vscode/
 *.swp
 *.swo
 *~
-
-# Data files and output
-*.h5
-*.hdf5
-pyflow_out/
-
-# Test output and logs
-# (No longer ignoring the whole test/ directory here)
-
-# PDF files (documentation, papers)
-*.pdf
-
-# Agent configuration and local workflow files
-AGENTS.md
-CLAUDE.md
-docs/agents/
-.scratch/
-
-# OS files
 .DS_Store
 Thumbs.db
 
-# Temporary files
+# Local workflow files and presentation drafts
+AGENTS.md
+CLAUDE.md
+/.github/skills/
+/.kilo/
+/.scratch/
+/docs/agents/
+/docs/presentations/
+/docs/当前进度与汇报主线.md
+/docs/基线与当前实现的优化清单.md
+/docs/10月1日后优化与汇报对照表.md
+
+# Logs, job output and local launchers
+*.log
 *.tmp
 *.temp
-*.log
-
-# Cython generated files (specific)
-code/core/dyn_cython.c
-code/core/dyn_cython.html
-
-# (Do not ignore .gitignore itself)
-
-
-# benchmark_results
-benchmark_results/
-time_data_CPU_GPU/
-test_results/
-aaa_real_k/
-liubo_diag/
-liubo_test_CPU_GPU_results/
-liubo_test_CPU_GPU_data/
-*.png
-*.pdf
+slurm-*.out
 /temp_output_test_0.txt
 /temp_output_test_1.txt
 /run_test_ckpt_torch_batch.sh
-/test_density/data/
-/test_density/datas/
 run_compress_modes.sh
+
+# Simulation data, checkpoints and profiler traces
+*.h5
+*.hdf5
+*.npy
+*.npz
+*.pt
+*.pth
+*.ckpt
+*.nsys-rep
+*.ncu-rep
+*.ncu-repz
+*.sqlite
+*.png
+*.pdf
+
+# Experiment output (tracked historical results stay in Git)
+/output/
+/outputs/
+/pyflow_out/
+/benchmark_results/
+/time_data_CPU_GPU/
+/test_results/
+/aaa_real_k/
+/liubo_diag/
+/liubo_test_CPU_GPU_results/
+/liubo_test_CPU_GPU_data/
 /test_density/
 /test_imb/datas/
 /test_imb/paper/
-/.github/
+/test_memory_pipeline/results/

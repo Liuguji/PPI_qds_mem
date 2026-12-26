@@ -6,6 +6,7 @@ import threading
 from unittest.mock import patch
 
 from smoke_test import flow, np, torch
+from core.flow_replay import StageReplay
 
 
 def check_grid(n, ids, grid=None, solver='dopri5', ckpt_step=2, check_h=True):
@@ -15,10 +16,9 @@ def check_grid(n, ids, grid=None, solver='dopri5', ckpt_step=2, check_h=True):
     lock = threading.Lock()
     actual_odeint = flow.torch_odeint
 
-    def record(rhs, state, times, *args, **kwargs):
+    def record_interval(state, duration):
         stage = {2: 'recompute', 4: 'forward', 6: 'backward'}[len(state)]
         gpu = state[0].device.index
-        duration = float(times[-1] - times[0])
         with lock:
             calls[stage].setdefault(gpu, []).append(duration)
             stream = int(torch.cuda.current_stream(state[0].device).cuda_stream)
@@ -28,9 +28,19 @@ def check_grid(n, ids, grid=None, solver='dopri5', ckpt_step=2, check_h=True):
                 streams['backward'].setdefault(gpu, set()).add(stream)
             if gpu == ids[0] and stage != 'forward':
                 h_stage_order.append(stage)
+
+    def record(rhs, state, times, *args, **kwargs):
+        record_interval(state, float(times[-1] - times[0]))
         return actual_odeint(rhs, state, times, *args, **kwargs)
 
+    actual_advance = StageReplay.advance
+
+    def record_replay(engine, h, operators, delta):
+        record_interval((*h, *operators), delta)
+        return actual_advance(engine, h, operators, delta)
+
     with patch.object(flow, 'torch_odeint', side_effect=record), \
+            patch.object(StageReplay, 'advance', record_replay), \
             patch.object(torch.linalg, 'eigvalsh', side_effect=AssertionError('unneeded spectral estimate')):
         result = flow.flow_imb_memory_pipeline(
             n, dict(dim=1, dis_type='linear', d=.2, J=.1, delta=.1),

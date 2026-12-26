@@ -13,7 +13,7 @@ os.environ.setdefault('JAX_PLATFORMS', 'cpu')
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'code'))
 import torch
 from core.checkpoint_compression import (
-    CompressionOptions, CheckpointWriter, encode_checkpoint, decode_checkpoint,
+    CompressionOptions, CheckpointWriter, PhaseCompressionState, encode_checkpoint, decode_checkpoint,
 )
 
 
@@ -50,6 +50,92 @@ class CompressionTest(unittest.TestCase):
                                        CompressionOptions(mode='coo', coo_eps=0, atol=0, rtol=0))
             self.assertEqual(packet.kind, 'coo')
             torch.testing.assert_close(decode_checkpoint(packet)[1], h4, rtol=0, atol=0)
+
+    def test_sliced_coo_coordinate_width_size_and_error_guard(self):
+        options = CompressionOptions(mode='coo', coo_encoding='sliced')
+        for n, width in ((16, 1), (17, 2)):
+            with self.subTest(n=n):
+                h2 = torch.eye(n)
+                h4 = torch.zeros((n,) * 4)
+                h4.view(-1)[::9] = 1
+                h4 = h4.transpose(2, 3)
+                h4[-1, -1, -1, -1] = 3
+                h4[0, 0, 1, 1] = 1e-10
+                h4[0, 1, 1, 0] = -1e-10
+                h4[0, 1, 2, 3] = 2e-9
+                expected = h4.clone()
+                expected[0, 1, 2, 3] = 0
+                count = int(expected.count_nonzero())
+                packet = encode_checkpoint(h2, h4, 1, options)
+                self.assertEqual(packet.kind, 'coo_sliced')
+                self.assertEqual(packet.nbytes, 4 * (2 * n**2 + 1) + count * (4 + width))
+                _, ptr, coords, values = packet.tensors
+                self.assertEqual(ptr.dtype, torch.int32)
+                self.assertEqual(coords.dtype, torch.uint8)
+                self.assertEqual(int(ptr[-1]), values.numel())
+                torch.testing.assert_close(decode_checkpoint(packet)[1], expected, rtol=0, atol=0)
+                strict = encode_checkpoint(h2, h4, 1, replace(options, atol=0, rtol=0))
+                self.assertEqual(strict.kind, 'dense')
+                torch.testing.assert_close(decode_checkpoint(strict)[1], h4, rtol=0, atol=0)
+
+    def test_sliced_coo_falls_back_to_flat_for_tiny_payloads(self):
+        options = CompressionOptions(coo_encoding='sliced', phase_aware=True)
+        for h4 in (self.h4, torch.zeros_like(self.h4)):
+            flat = encode_checkpoint(self.h2, h4, 0, CompressionOptions())
+            packet = encode_checkpoint(self.h2, h4, 0, options)
+            self.assertEqual(packet.kind, 'coo')
+            self.assertEqual(packet.nbytes, flat.nbytes)
+            torch.testing.assert_close(decode_checkpoint(packet)[1], decode_checkpoint(flat)[1])
+
+    def test_auto_uses_previous_rank_and_can_grow_again(self):
+        opts = CompressionOptions(phase_aware=True, atol=2e-5, rtol=1e-5)
+        state = PhaseCompressionState(r_hint=1)
+        h4 = self.lowrank()
+        for step in range(2):
+            record = encode_checkpoint(self.h2, h4, step, opts, state=state)
+            self.assertEqual(record.kind, 'rsvd')
+            self.assertEqual(record.tensors[2].numel(), 2)
+            self.assertEqual(state.r_hint, 2)
+            self.assertLessEqual(record.max_scaled_error, 1)
+
+    def test_auto_caps_rank_by_sliced_payload_without_extra_margin(self):
+        h4 = torch.zeros_like(self.h4)
+        h4.view(64, 64)[:4, :40] = 1
+        opts = CompressionOptions(coo_encoding='sliced', phase_aware=True, atol=2e-5, rtol=1e-5)
+        state = PhaseCompressionState(phase='mid')
+        # Saving 32 bytes over sliced COO is enough. Only rank 1 fits.
+        packet = encode_checkpoint(self.h2, h4, 1, opts, state=state)
+        self.assertEqual(packet.kind, 'rsvd')
+        self.assertEqual(packet.candidates[1]['bytes'], 1316)
+        self.assertEqual(packet.tensors[2].numel(), 1)
+        self.assertEqual(packet.nbytes, 1284)
+        stateless = encode_checkpoint(self.h2, h4, 1, replace(opts, phase_aware=False))
+        self.assertEqual((stateless.kind, stateless.nbytes), ('rsvd', 1284))
+        h4.view(64, 64)[:4, 38:] = 0
+        packet = encode_checkpoint(self.h2, h4, 2, opts, state=state)
+        self.assertEqual(packet.kind, 'coo_sliced')
+        self.assertEqual(packet.nbytes, 1276)
+        self.assertEqual(packet.candidates[-1]['reason'], 'cannot_beat_current_size')
+
+    def test_cpu_auto_phase_pruning_and_recent_failures(self):
+        opts = CompressionOptions(coo_encoding='sliced', phase_aware=True, max_rank=1,
+                                  rsvd_cooldown_steps=2)
+        h4 = torch.zeros_like(self.h4)
+        gen = torch.Generator().manual_seed(23)
+        rows = (3, 16, 16, 24, 24, 3)
+        with CheckpointWriter(opts, 'cpu', 'cpu') as writer:
+            for step, count in enumerate(rows):
+                h4.zero_()
+                h4.view(64, 64)[:count] = torch.randn(count, 64, generator=gen)
+                writer.add(step, self.h2, h4)
+            packets = writer.finish()
+        self.assertEqual(writer.compression_state.steps_seen, len(rows))
+        self.assertTrue(all(packet.kind == 'coo_sliced' for packet in packets))
+        reports = [p.candidates[-1] for p in packets]
+        self.assertEqual([r['phase'] for r in reports], ['early', 'mid', 'mid', 'mid', 'mid', 'late'])
+        self.assertEqual([r['reason'] for r in reports], [
+            'phase_sparse_fast_path', 'rsvd_error_or_rank_limit', 'rsvd_cooldown',
+            'rsvd_cooldown', 'rsvd_error_or_rank_limit', 'phase_sparse_fast_path'])
 
     def test_dense_fallback_on_size_or_error(self):
         for h4, options in (
@@ -148,9 +234,26 @@ class CompressionTest(unittest.TestCase):
         self.assertEqual(len(writer.calibrations), 1)
         self.assertTrue(all(p.kind == 'rsvd' for p in packets))
 
+    def test_original_cpu_auto_tries_coo_first_and_calibrates_only_on_fallback(self):
+        opts = CompressionOptions(atol=2e-5, rtol=1e-5)
+        h4 = torch.zeros_like(self.h4)
+        h4.view(64, 64)[:32, :32] = 1
+        with CheckpointWriter(opts, 'cpu', 'cpu') as writer:
+            writer.add(1, self.h2, h4)
+            self.assertFalse(writer.calibrations)
+            writer.add(2, self.h2, self.lowrank())
+            writer.add(3, self.h2, self.lowrank())
+            packets = writer.finish()
+        self.assertIsNone(writer.compression_state)
+        self.assertEqual([trial['step'] for trial in writer.calibrations], [2])
+        self.assertEqual([p.kind for p in packets], ['coo', 'rsvd', 'rsvd'])
+        torch.testing.assert_close(decode_checkpoint(packets[0])[1], h4, atol=0, rtol=0)
+
     def test_invalid_parameters_and_nonfinite_input(self):
         for changes in ({'mode': 'bad'}, {'atol': -1}, {'rtol': float('nan')},
-                        {'coo_eps': float('inf')}, {'max_rank': 1.5}, {'min_savings': 1}):
+                        {'coo_eps': float('inf')}, {'max_rank': 1.5}, {'min_savings': 1},
+                        {'coo_encoding': 'bad'}, {'phase_aware': 1},
+                        {'rsvd_cooldown_steps': -1}, {'early_late_sparse_threshold': float('nan')}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 CompressionOptions(**changes)
         self.h4[0, 0, 0, 0] = float('nan')
@@ -160,6 +263,29 @@ class CompressionTest(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), 'real CUDA is required for streams and DMA')
 class CudaCompressionTest(unittest.TestCase):
+    def test_sliced_gpu_writer_phase_history_and_roundtrip(self):
+        source = torch.device('cuda:0')
+        options = CompressionOptions(coo_encoding='sliced', phase_aware=True)
+        for n in (8, 17):
+            h2 = torch.eye(n)
+            original = torch.zeros((n,) * 4)
+            original.view(n*n, n*n)[:3] = 1
+            for asynchronous in (False, True):
+                with self.subTest(n=n, asynchronous=asynchronous):
+                    with CheckpointWriter(options, source, source, asynchronous=asynchronous) as writer:
+                        writer.add_initial(h2, original)
+                        h4 = original.to(source)
+                        writer.add(1, h2.to(source), h4)
+                        h4.zero_()
+                        initial, packet = writer.finish()
+                    self.assertEqual(writer.compression_state.steps_seen, 2)
+                    self.assertEqual(packet.kind, 'coo_sliced')
+                    self.assertEqual(packet.candidates[-1]['reason'], 'phase_sparse_fast_path')
+                    self.assertEqual(writer.d2h_bytes, packet.nbytes)
+                    self.assertEqual(initial.nbytes, packet.nbytes)
+                    gpu = packet.with_tensors(t.to(source) for t in packet.tensors)
+                    torch.testing.assert_close(decode_checkpoint(gpu)[1].cpu(), original, atol=0, rtol=0)
+
     def test_auto_selects_smallest_on_owner_and_owns_snapshot(self):
         source = torch.device('cuda:0')
         other = torch.device(f'cuda:{min(1, torch.cuda.device_count() - 1)}')

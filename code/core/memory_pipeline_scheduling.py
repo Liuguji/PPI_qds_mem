@@ -5,8 +5,56 @@ No CUDA calls or simulation state live here. Times are CUDA event intervals
 train the model; changing a partition still requires a safe flow boundary.
 """
 from collections import deque
-from math import isfinite
+from math import isclose, isfinite
+from numbers import Integral, Real
 from statistics import median
+
+
+def plan_checkpoint_stride(*, steps, checkpoint_bytes, dense_h_bytes,
+                           cpu_archive_bytes, gpu_trajectory_bytes,
+                           load_decode_s, recompute_step_s, backward_step_s,
+                           replay_max_points=1024):
+    """Smallest stride meeting the report's archive, two-slot and timing bounds.
+
+    This is an offline design estimate for the original, unsubdivided grid.
+    Budgets exclude staging, solver and codec workspaces. Reserve an additional
+    dense endpoint if needed. The single GPU serializes H and O computation,
+    so satisfying the timing inequality does not imply actual overlap.
+    """
+    for name, value in (('steps', steps), ('dense_h_bytes', dense_h_bytes),
+                        ('cpu_archive_bytes', cpu_archive_bytes),
+                        ('gpu_trajectory_bytes', gpu_trajectory_bytes),
+                        ('replay_max_points', replay_max_points)):
+        if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
+            raise ValueError(f'{name} must be a positive integer')
+    for name, value in (('checkpoint_bytes', checkpoint_bytes),
+                        ('load_decode_s', load_decode_s),
+                        ('recompute_step_s', recompute_step_s),
+                        ('backward_step_s', backward_step_s)):
+        if isinstance(value, bool) or not isinstance(value, Real) or not isfinite(value) or value < 0:
+            raise ValueError(f'{name} must be a finite nonnegative number')
+    if checkpoint_bytes == 0 or backward_step_s == 0 or replay_max_points < 2:
+        raise ValueError('Need positive checkpoint size and backward time, replay_max_points >= 2')
+    capacity = int(cpu_archive_bytes // checkpoint_bytes)
+    if capacity < 2:
+        raise ValueError('CPU archive cannot hold both endpoints')
+    k_min = (steps + capacity - 2) // (capacity - 1)
+    k_max = min(steps, gpu_trajectory_bytes // (2 * dense_h_bytes), replay_max_points - 1)
+    if k_min > k_max:
+        raise ValueError(f'No stride satisfies CPU and GPU limits (min={k_min}, max={k_max})')
+    for k in range(k_min, k_max + 1):
+        prepare = load_decode_s + (k - 1) * recompute_step_s
+        consume = k * backward_step_s
+        if prepare <= consume or isclose(prepare, consume, rel_tol=1e-12):
+            count = (steps + k - 1) // k + 1
+            return dict(ckpt_step=k, checkpoint_count=count,
+                        archive_bytes=count * checkpoint_bytes,
+                        trajectory_bytes=2 * k * dense_h_bytes,
+                        prepare_s=prepare, consume_s=consume,
+                        pipeline_kwargs=dict(ckpt_step=k, segment_slots=2, max_segment_slots=2,
+                                             adaptive_checkpoint=False, adaptive_scheduling=False,
+                                             replay_max_points=replay_max_points))
+    raise ValueError('No stride satisfies the ideal recovery time within these memory limits')
 
 
 class _OperatorCost:

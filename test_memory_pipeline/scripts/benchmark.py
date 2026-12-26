@@ -42,6 +42,10 @@ def main():
     ap.add_argument('--checkpoint-prefetch-slots', type=int, default=4,
                     help='encoded checkpoint prefetch capacity (minimum 2)')
     ap.add_argument('--qmax', type=int, default=8)
+    ap.add_argument('--flow-grid-size', type=int,
+                    help='take qmax points from the zero-based production grid of this size')
+    ap.add_argument('--segment-slots', type=int, help='fix the number of dense reverse slots')
+    ap.add_argument('--retry-joint-on-failure', action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument('--lmax', type=float, default=0.15)
     ap.add_argument('--cutoff', type=float, default=1e-6)
     ap.add_argument('--ckpt-step', type=int, default=3)
@@ -49,6 +53,9 @@ def main():
     ap.add_argument('--rtol', type=float, default=1e-6)
     ap.add_argument('--atol', type=float, default=1e-6)
     ap.add_argument('--solver', choices=('rk4', 'dopri5'), default='dopri5')
+    ap.add_argument('--execution', choices=('auto', 'joint', 'replay'), default='auto')
+    ap.add_argument('--compression-coo-encoding', choices=('flat', 'sliced'))
+    ap.add_argument('--compression-phase-aware', action=argparse.BooleanOptionalAction)
     ap.add_argument('--substeps', type=int, default=32)
     ap.add_argument('--reverse-max-step', type=float)
     ap.add_argument('--replay-max-points', type=int, default=1024)
@@ -69,7 +76,8 @@ def main():
                     help='disable asynchronous pinned CPU checkpoint copies')
     ap.add_argument('--warmup', type=int, default=1)
     ap.add_argument('--repeats', type=int, default=1)
-    ap.add_argument('--compare-original', action='store_true', help='also measure unchanged flow_imb 1111; differences are reported, not asserted equal')
+    ap.add_argument('--compare-original', action='store_true',
+                    help='also run flow_imb with its four switches enabled (1111)')
     ap.add_argument('--output', required=True)
     config_path = ap.parse_known_args()[0].config
     if config_path:
@@ -98,7 +106,16 @@ def main():
     else:
         ham = dict(dim=a.dim, dis_type=a.dis_type, d=a.dis, J=a.J,
                    delta=a.delta, x=0.0, seed=a.seed)
-    dl = np.logspace(-3, np.log10(a.lmax), a.qmax)
+    if a.flow_grid_size is None:
+        dl = np.logspace(-3, np.log10(a.lmax), a.qmax)
+    else:
+        if a.flow_grid_size < a.qmax:
+            ap.error('flow-grid-size must be >= qmax')
+        dl = np.r_[0., np.logspace(-3, np.log10(a.lmax), a.flow_grid_size - 1)][:a.qmax]
+    fixed_slots = {}
+    if a.segment_slots is not None:
+        fixed_slots = dict(segment_slots=a.segment_slots, max_segment_slots=a.segment_slots,
+                           adaptive_scheduling=False, adaptive_checkpoint=False)
     common = dict(t_val=a.t_val, ckpt_step=a.ckpt_step)
 
     def call(original=False):
@@ -106,11 +123,14 @@ def main():
             return flow.flow_imb_memory_pipeline(a.n, ham, dl, a.qmax, a.cutoff, gpu_ids=ids,
                                                 rtol=a.rtol, atol=a.atol, prefetch=not a.no_prefetch,
                                                 async_checkpoint_d2h=not a.sync_checkpoint_d2h,
-                                                solver=a.solver, substeps=a.substeps,
+                                                solver=a.solver, substeps=a.substeps, execution=a.execution,
+                                                compression_coo_encoding=a.compression_coo_encoding,
+                                                compression_phase_aware=a.compression_phase_aware,
                                                 reverse_max_step=a.reverse_max_step,
                                                 replay_max_points=a.replay_max_points,
                                                 diagnostics=a.diagnostics,
                                                 check_operator_finite=a.check_operator_finite,
+                                                retry_joint_on_failure=a.retry_joint_on_failure,
                                                 check_backward_h=a.check_backward_h,
                                                 checkpoint_prefetch_slots=a.checkpoint_prefetch_slots,
                                                 checkpoint_compression=a.checkpoint_compression,
@@ -124,7 +144,7 @@ def main():
                                                 compression_min_savings=a.compression_min_savings,
                                                 compression_seed=a.compression_seed,
                                                 compression_queue_size=a.compression_queue_size,
-                                                **common)
+                                                **fixed_slots, **common)
         changes = dict(pipeline_switch='1', parallel_switch='1', compress_switch='1',
                        checkpoint_switch='1', compress_mode='0', PYFLOW_GPU_IDS=a.gpu_ids,
                        PYFLOW_NUM_GPUS=str(len(ids)), PYFLOW_GPU_ID=str(ids[0]),
@@ -170,11 +190,12 @@ def main():
                       'compression_queue_size', 'compression_cpu_pending_peak_bytes',
                       'compression_snapshot_gpu_peak_bytes', 'checkpoint_writer_metrics',
                       'compression_d2d_bytes', 'compression_calibration', 'checkpoint_compression_records',
-                      'checkpoint_plan', 'ckpt_step_requested', 'adaptive_checkpoint',
+                      'checkpoint_plan', 'ckpt_step_requested', 'ckpt_step', 'adaptive_checkpoint', 'prefetch',
                       'async_checkpoint_d2h', 'checkpoint_d2h', 'checkpoint_d2h_bytes',
                       'checkpoint_pinned_staging_bytes',
                       'pinned_staging_bytes', 'gpu_staging_bytes', 'timing', 'nfe', 'ode_solves', 'transfers',
-                      'solver', 'substeps', 'reverse_max_step', 'reverse_grid_mode',
+                      'solver', 'substeps', 'execution', 'stage_replay', 'ode_error_control_retry',
+                      'reverse_max_step', 'reverse_grid_mode',
                       'replay_steps', 'h_recompute_steps', 'h_recompute_steps_saved',
                       'checkpoint_boundary_policy', 'reverse_compute_policy', 'segment_trajectory_max_bytes',
                       'segment_slots', 'segment_slots_initial', 'segment_slots_max',
@@ -216,6 +237,10 @@ def main():
     report = dict(config=config, environment=dict(torch=torch.__version__, cuda=torch.version.cuda,
                   gpu_names={str(i): torch.cuda.get_device_name(i) for i in ids}, git_commit=commit,
                   source_sha256=source_hash,
+                  replay_source_sha256=hashlib.sha256(
+                      (ROOT / 'code/core/flow_replay.py').read_bytes()).hexdigest(),
+                  contractions_source_sha256=hashlib.sha256(
+                      (ROOT / 'code/core/flow_contractions.py').read_bytes()).hexdigest(),
                   compression_source_sha256=hashlib.sha256(
                       (ROOT / 'code/core/checkpoint_compression.py').read_bytes()).hexdigest()), results=rows)
     if a.compare_original:

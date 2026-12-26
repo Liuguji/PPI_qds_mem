@@ -1,6 +1,6 @@
 # 联合流方程与 CPU 采样点实验
 
-更新时间：2026-09-29。当前版本：正向采样点后台连续回传/转存、采样边界复用、R 单计算流与独立 D2D 提交。
+基于 2026-10-01 的 `feature/ckpt`（`c8366ac85`），单卡加 CPU 主存的优化范围以[《量子动力学模拟的执行与存储优化详解》第 3 至 5 节](/workspace/QDS_PPT/量子动力学模拟_执行与存储优化详解.md)为准。文档第 6 节引用的历史成绩只用于理解机制，11 月、12 月的工程版本均不作为移植目标。
 
 实验范围（2026-09-29 确定）：后续实验以 **n≤49** 为范围，重点评估该范围内的
 自适应算符分配、流水线效率和存储开销。n=64 的失败记录仅保留为当前配置的容量边界，
@@ -8,6 +8,82 @@
 
 入口是 `code/core/diag_routines/spinless_fermion copy.py` 中独立的
 `flow_imb_memory_pipeline(...)`。正式 `flow_imb` 未修改，也不会被这个函数调用。
+
+## 单 GPU 与 CPU 主存
+
+单卡、`solver='dopri5'` 且 `ode_error_control='hamiltonian'` 时，默认
+`execution='auto'` 选择阶段回放。显式 `execution='replay'` 会检查这三项条件。
+多卡、RK4 或联合误差控制默认走原有求解器。用 `execution='joint'` 可单独切换到
+原联合求解器，误差仍由 `ode_error_control` 控制。联合积分沿用原先的列表收集与
+`torch.stack` 拼段，默认使用扁平 COO，关闭按阶段筛选。回放采用预分配的段缓冲。
+两条路径都可显式指定编码选项。复核 10 月 1 日的历史结果时，请使用该提交的独立源码。
+
+10 月 1 日已有算符批量协同、同阶段共享生成元、按 H 范数判步、间隔采样和单点压缩。
+这次的主要增量是将 H 的试步与 O 的更新分开，减少整批算符的临时存储与重复求导，
+并改进检查点编码和反向补算的写入方式。
+
+| 《详解》 | 在 10 月 1 日版上的处理 | 代码 |
+|---|---|---|
+| §3.1–3.3 批量推进 | 沿用按站点批处理。H 产生阶段生成元和步长权重，只有 H 形成误差向量。拒步重试保留起点，接受后整批 O 回放，阶段信息不写入 CPU 检查点 | [StageReplay](../code/core/flow_replay.py) |
+| §3.4–3.5 单步显存 | O₄ 八项收缩直接累加到阶段行。H 用七行，O 用六行，终点形成后复用首行。大向量用 Triton 融合加权和起点相加，其他情况用矩阵乘法与原地加法 | [收缩与加权](../code/core/flow_contractions.py) |
+| §3.6–3.7 跨步复用 | 正向和段内 H 补算复用已接受端点导数及建议步长。换段后重算起点导数。反向每个区间重取右端 H，只继承建议步长，跳过无后续用途的最终 O 求导 | [积分器](../code/core/flow_replay.py) |
+| §3.8、§4.1–4.3、§5.2 演化与归档 | 沿用海森堡绘景实虚分量批处理、CDW 归约、间隔采样、有界异步转存和预取。补算直接写入预分配的轨迹段，避免列表与拼接结果并存 | [流水线](../code/core/diag_routines/spinless_fermion%20copy.py) |
+| §4.4–4.5 单点编码 | 比较切片和扁平 COO 实际字节。根据阶段、上次成功秩和失败记录筛选 rSVD 候选，保留逐元素解码验收与稠密回退 | [检查点编码](../code/core/checkpoint_compression.py) |
+| §5.1 采样间隔 | `plan_checkpoint_stride` 按归档预算、双段显存和理想准备时间选最小可行整数，返回可传给流水线的 `pipeline_kwargs`，无解时报错 | [离线估算](../code/core/memory_pipeline_scheduling.py) |
+
+单卡的 H 补算与 O 反向推进共用计算流。两段缓冲允许预取，时间不等式只描述理想重叠。
+估算时要从可用显存中另扣算符、积分器、编解码、端点和中转空间。参考配置固定间隔 40，
+不会自动套用离线模型。两项中间轴收缩按算符逐个提交，仍需整程计时评估调度开销。
+
+### 复现短测
+
+在仓库根目录运行，使用带 CUDA 的 PyTorch、torchdiffeq 和可选的 Triton。
+如编译器找不到 `cuda.h`，将 CUDA 头文件目录加入 `CPATH`。下例取原 10,000 点网格的
+前三个点，包含零点，只演化两个区间。可用 `--qmax` 调整前缀长度。
+同一配置加 `--qmax 10000` 可使用全部网格并按收敛条件提前结束。配置固定
+`ckpt_step=40` 和两个段槽，开启预取和异步转存，关闭自适应选点、段槽调整和失败后联合重跑。
+
+```bash
+CPATH=/usr/local/cuda/include CUDA_VISIBLE_DEVICES=0 python test_memory_pipeline/scripts/benchmark.py \
+  --config test_memory_pipeline/configs/single_gpu_n49_prefix.json \
+  --output /tmp/qds_n49_prefix.json
+python test_memory_pipeline/scripts/smoke_test.py --gpu-ids 0
+python test_memory_pipeline/scripts/single_gpu_replay_test.py -v
+```
+
+查看 `execution` 和 `ode_error_control_retry` 确认实际路径。`stage_replay` 分正向、
+补算、反向报告 H 与整批 O 求导次数、跨区间端点命中、步长继承及接受和拒绝次数。
+反向 O 的一次计数包含实部和虚部。`checkpoint_formats` 与 `checkpoint_compression_records`
+给出编码计数、逐点误差与跳过原因。旧字段 `nfe` 在回放路径按 H 求导次数计。
+
+### 2026-12-25 按《详解》修正后的单卡核对
+
+在 A100-SXM4-40GB 上使用 PyTorch 2.9.1、FP32。以下只核对路径和短程结果。
+
+| 算例 | 核对结果 |
+|---|---|
+| n=4，7 个区间，t=0.3，自动压缩 | 从 Git 单独导出 `c8366ac85`，与工作区的 `execution='joint'` 比较。H、正反向算符、密度和不平衡度逐项相同，三阶段求导次数相同，检查点均占 3,376 字节。工作区回放与该提交的密度和不平衡度最大绝对差分别为 4.71×10⁻⁶、2.87×10⁻⁶ 以内 |
+| n=4，同一网格，稠密检查点 | 回放与独立 SciPy FP64 解比较，H 及正反向算符最大绝对差在 1.72×10⁻⁷ 以内 |
+| n=4，参考配置取 43 个点 | 42 个区间得到 3 个检查点，补算 40 个区间。正向、段内补算和反向的跨区间导数复用各为 41、38、0 次。实测间隔 40，两个段槽，预取和异步转存开启，两项自适应关闭 |
+| n=36、49，参考配置各取 3 个点 | 各完成两个区间的正向、海森堡绘景演化和反向。两例均补算一个 H 区间，分别生成一个扁平 COO 和一个切片 COO，未触发联合重跑 |
+
+### 2026-12-25 单卡验证（范围修正前）
+
+以下数据来自先前的工作区快照。修正后的实现沿用 10 月 1 日的掩码分配和运行时段槽预算，
+并去掉了自动编码时额外的百分比收益门槛。表中时间、峰值与压缩结果仅代表当时的代码。
+
+在 A100-SXM4-40GB、PyTorch 2.9.1、torchdiffeq 0.2.2 上使用 FP32。
+峰值为测量前重置统计后的 `torch.cuda.max_memory_allocated`，覆盖正向到反向的整个短窗。
+
+| 算例 | 结果 | 适用范围 |
+|---|---|---|
+| n=4，7 个区间，t=0.3 | 对照 SciPy FP64，H 和正反向算符各分量最大绝对差 1.72×10⁻⁷ 以内 | 另测 t=0 往返、端点一致性、异常退出和重试 |
+| n=25，3 个区间，t=10 | 独立导出的 `c8366ac` 峰值 1,670.69 MiB，当前回放 702.43 MiB，降低 57.96%。Density 和 Imbalance 最大绝对差分别为 6.74×10⁻⁶ 和 1.32×10⁻⁶ 以内 | 同一模型、两边均用稠密检查点，隔离执行和工作区改动。H₂ 最大绝对差 8.02×10⁻⁵ 以内 |
+| n=49，2 个区间，t=10 | [短测配置](configs/single_gpu_n49_prefix.json) 峰值 19.40 GiB，补算 1 个 H 区间，1 个扁平 COO 和 1 个切片 COO 合计 421,792 字节 | 只验证新路径能跑通，未测旧版同规模峰值 |
+
+n=25 对照沿用上述模型参数，将 n 改为 25，网格取 `[0, .002, .004, .006]`，
+`ckpt_step=2`，开启 `check_backward_h`，其余数值容差相同。以上均未跑到完整收敛，
+不能据此推断整程加速比或长期误差。
 
 ## 当前框架图与文档导航
 
@@ -103,8 +179,8 @@ result = flow.flow_imb_memory_pipeline(
 1. 传入模型参数字典时，在第一张选定 GPU 上直接构造 H2/H4，再复制同一份 H 到其他
    GPU；每张 GPU 直接创建自己的算符行，不再单卡分配完整算符后分发。已有 Hamiltonian
    数组/张量入口继续保留原始数值；参数入口不在 CPU 构造 H4。初始 checkpoint 也经 D2H 保存。
-2. 在算符 GPU 上，每个相邻 `dl_list` 区间调用一次 ODE，联合积分
-   `(H2, H4, O2_batch, O4_batch)`。每次 RHS 求值都从当前 H 计算 eta。
+2. 每个相邻 `dl_list` 区间更新 `(H2, H4, O2_batch, O4_batch)`。
+   单卡回放按 H 已接受的阶段更新 O，联合求解器在每次 RHS 同时更新 H 和 O。
 3. 每隔 `ckpt_step` 个输入网格区间保存 H，保留初始点和最终点。H2 保持稠密，H4 按
    检查点选择 dense/COO/rSVD；CPU 长期保存编码后的数据。默认使用有界 pinned CPU
    队列异步 D2H。默认在采样 GPU 的独立 stream 编码，CPU 负责队列及 staging；
@@ -115,7 +191,7 @@ result = flow.flow_imb_memory_pipeline(
    保留项目既有截断公式和二阶项 cos 约定；复用实部输入空间，不构造完整复数算符。
 5. 重算 GPU 按逆序读取 CPU 采样点，只重建两个采样点之间未保存的 H；已保存端点
    直接复用，最终 H 使用采样 GPU 的现有值。算符使用每个小步的 **右端点** 初始化 H，
-   联合积分 `(-dH, -dO)`，并可用段左采样点继续反向一步。解压、H 重算和本卡算符
+   按 `(-dH, -dO)` 反向积分，并可用段左采样点继续反向一步。解压、H 重算和本卡算符
    反向在同一计算 stream 逐段串行，H2D/D2D 独立。各卡消费按本地 FIFO/就绪事件
    推进，不逐段等待其他卡；允许显存预算内缓存多段轨迹。
 6. 每个 GPU 计算自己算符的密度与局部不平衡度，按实际 site 编号加权，只将一个
@@ -135,8 +211,8 @@ H 轨迹广播到当前 operator GPU，各 GPU 并行处理自己的反向算符
 不汇总完整算符。`gpu_ids='0'` 可在单卡运行。
 
 `flow_imb_memory_pipeline` 默认使用 `ode_error_control='hamiltonian'`：
-`torchdiffeq` 的自适应误差范数只读取 H2/H4，因此正向 H+算符联合演化、反向 H 单独
-重算和反向 H+算符联合演化在相同方向、区间和 H 锚点下不会因算符批次大小改变自适应节点。
+回放路径仅构造 H2/H4 的误差，联合求解器的自适应范数只读取 H2/H4。
+即使锚点相同，不同的建议步长历史也可能让补算与原正向采用不同的内部小步。
 `check_operator_finite=False` 默认关闭每次 ODE 结束的算符 NaN/Inf 扫描；反向阶段不再
 重复执行同一项扫描。显式开启后，发现算符 NaN/Inf 可从头使用 `ode_error_control='joint'`
 重跑；关闭检查时不会自动发现这种失败或触发该重试。传入 `retry_joint_on_failure=False` 可关闭自动重跑，
@@ -232,27 +308,29 @@ ODE；采样每个网格点时，H-only 重算次数为零。默认不启用检�
 ## 检查点压缩与设备选择
 
 `checkpoint_compression` 默认 `auto`，支持 `dense`、`coo`、`rsvd`、`auto`。
-仅压缩 H4；H2 始终使用稠密 float32。auto 比较 COO、rSVD 和 dense，选择满足误差
-要求的最小有效表示。先得到 COO 结果，再计算 rSVD 即使秩为 1 也至少需要的存储量；
-若此下限已经不小于当前候选，直接排除 rSVD，避免无收益的 QR/SVD 和重构验收；
-否则实际计算低秩候选。比较策略与当前编码器全部计算再选最小的结果一致，不按经验跳过；
-并不穷举所有可能的秩和编码方法。
+H2 始终使用稠密 float32，H4 在实际评估且通过误差验收的候选中取载荷最小者。
+回放默认先比较 COO 与 dense，再以现有载荷限制 rSVD 秩。采用
+`compression_phase_aware=True`，可根据稀疏度、近期失败及上次成功秩减少分解尝试。
+设为 `False` 可关闭这项筛选，保留按字节下界排除无收益候选。
 默认在采样 GPU 上创建一份不可变快照，由单一后台线程和独立压缩 stream 完成，
 可与后续正向流重叠；不再强制两种编码互相竞争 GPU 资源。只有获选数据回传 CPU。
 显式 coo/rsvd 也会回退，避免为了压缩而放宽误差或保存比原始张量更大的结果。
 
-- COO 保存展平索引和值，通常采用 int32 索引，超出索引范围时使用 int64。
+- `compression_coo_encoding='flat'` 保存展平索引和值，通常采用 int32 索引。
+  回放默认 `'sliced'`，按前两轴分片并存 int32 指针，后两轴在 n≤16 时合占 1 字节，
+  在 17≤n≤256 时合占 2 字节。超出范围或指针开销过高时仍用扁平索引。
   `compression_eps=1e-8` 控制筛选阈值；密度/交换项精确保留。eps=0 只删除精确零。
 - rSVD 使用局部随机数生成器、随机投影、QR、幂迭代和小矩阵 SVD，是真正的随机化
-  SVD，不调用分支 11 的“完整 SVD 后截断”路径。秩从最多 8 开始增长，受
+  SVD。初探秩最多为 8，启用阶段筛选后可从前一次成功的秩开始，受
   `compression_max_rank=64` 和实际存储收益限制。`compression_oversample=8`、
   `compression_niter=1`、`compression_seed=42` 可调，不改变全局 Torch RNG。
   解码时精确恢复密度/交换项；输入满足费米子禁止指标零掩码时，解码也保持该零掩码。
 - 每个候选实际解码，并要求逐元素满足
   `abs(H4 - decoded) <= compression_atol + compression_rtol * abs(H4)`，
   默认 `compression_atol=1e-8`、`compression_rtol=1e-6`。
-  显式 coo/rsvd 时，`compression_min_savings=0.05` 要求整个记录至少节省 5%；
-  auto 按用户要求直接比较最小有效字节数，不使用这项最小节省门槛。dense 在大小相同时优先。
+  显式 coo/rsvd 时，`compression_min_savings=0.05` 要求整个记录至少节省 5%。
+  自动比较时，按已验收候选的最小载荷限制可尝试的秩，rSVD 只需更小即可获选。
+  大小相同时优先保留 dense。
   局部重建界限不是动力学误差保证，仍需完整算符往返与网格收敛验证。
 
 `compression_device` 支持：
@@ -495,7 +573,10 @@ python test_memory_pipeline/scripts/ode_error_control_compare.py \
 在 GPU 压缩，`--checkpoint-compression rsvd --compression-device cpu` 在 CPU 做低秩编码。
 benchmark 同时支持上述 compression 参数的同名连字符选项。
 `--check-backward-h` 显式开启反向小步 H 检查；默认关闭。
-`--no-prefetch` 比较同步搬运；`--compare-original` 额外运行正式 1111。
+`--no-prefetch` 用于比较同步搬运。`--compare-original` 额外运行本仓库的 `flow_imb`。
+其记录中的 `original_1111` 表示流水线、并行、压缩、检查点四个开关都设为 1，与 11 月 11 日无关。
+使用上方短测配置对照原联合路径时，需同时指定
+`--execution joint --compression-coo-encoding flat --no-compression-phase-aware`，覆盖配置中的回放和编码选项。
 正式版本使用步内冻结 H/eta，新版使用联合动态积分，因此它们的差异不再只是采样点
 存储位置，不能将时间差直接归因为内存优化。物理时间阶段沿用已有
 `_time_evolve_n2_n4_torch` 的截断公式（包括二阶项的 cos 约定），本次未重新推导。

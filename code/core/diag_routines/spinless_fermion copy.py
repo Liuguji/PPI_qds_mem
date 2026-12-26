@@ -11383,6 +11383,7 @@ def flow_imb_memory_pipeline(
     rtol=None,
     atol=None,
     ode_error_control='hamiltonian',
+    execution='auto',
     check_operator_finite=False,
     check_backward_h=False,
     prefetch=True,
@@ -11404,6 +11405,8 @@ def flow_imb_memory_pipeline(
     compression_min_savings=0.05,
     compression_seed=42,
     compression_queue_size=2,
+    compression_coo_encoding=None,
+    compression_phase_aware=None,
     flow_lmax=1000.0,
     flow_grid_size=10000,
     flow_lmin=1e-3,
@@ -11427,8 +11430,14 @@ def flow_imb_memory_pipeline(
     array/tensor model objects preserve their exact inputs. Each GPU creates
     only its local density-operator rows. The small flow grid stays on CPU.
 
-    Each adjacent pair in dl_list starts a fresh ODE solve. Forward state is
-    (H2, H4, O2_batch, O4_batch), with eta rebuilt at EVERY RHS evaluation.
+    With execution='auto', one GPU, DOPRI5 and Hamiltonian error control,
+    H selects the accepted stages and the batch replays their generators.
+    Only continuous forward endpoints can reuse the previous derivative.
+    execution='joint' keeps the original per-interval torchdiffeq solver.
+    execution='replay' requires all three conditions above. Replay defaults
+    to sliced COO and phase-aware candidate selection. Both compression
+    settings can be overridden independently of the integrator.
+    Forward state is (H2, H4, O2_batch, O4_batch).
     Backward state contains H plus real/imaginary operator parts. Recomputed
     or saved RIGHT endpoints anchor H at EVERY backward micro-interval.
     Saved checkpoint endpoints are never recomputed: each block reconstructs
@@ -11452,12 +11461,13 @@ def flow_imb_memory_pipeline(
     are also placed by site ID on that GPU, then the complete Density array
     is returned directly to CPU. No separate output GPU is needed.
     Checkpoints remain in pageable CPU RAM. H2 stays dense; H4 uses dense,
-    flat-index COO, or randomized SVD after an elementwise reconstruction check.
+    flat or sliced COO, or randomized SVD after an elementwise reconstruction check.
     auto compares COO, low rank and dense by valid encoded payload size.
     compression_device selects cpu, gpu (joint-flow GPU), recompute, or auto.
     Default auto/gpu placement snapshots H on the sampling owner and evaluates
     encodings in a bounded background worker/stream. A byte lower bound skips
-    rSVD only when it cannot beat dense/COO; otherwise both codecs are tested.
+    uneconomic rSVD attempts. Phase-aware selection can also skip attempts
+    based on sparsity and recent failures.
     Only the smallest valid candidate is sent to CPU. Explicit other
     placements and single-codec modes remain available for comparisons.
     Default async_checkpoint_d2h continuously submits encoded checkpoints to
@@ -11528,9 +11538,8 @@ def flow_imb_memory_pipeline(
     checkpoint_memory_budget_bytes overrides the detected available-memory
     estimate; checkpoint_memory_fraction controls the fraction used otherwise.
     ``ode_error_control='hamiltonian'`` (the default) makes adaptive ODE
-    control read only H2/H4 for every solve.  This keeps the adaptive nodes and
-    RHS count consistent between H-only recomputation and coupled H+operator
-    solves with the same direction, interval, and H anchor.  Operator states
+    control read only H2/H4 for every solve. Adaptive nodes also depend on
+    the suggested step inherited from the previous interval. Operator states
     are checked for non-finite values only when ``check_operator_finite=True``;
     this check is disabled by default. ``'joint'`` restores torchdiffeq's
     default mixed state norm for comparison or recovery runs.  Forward and
@@ -11561,12 +11570,6 @@ def flow_imb_memory_pipeline(
         raise ValueError('progress_callback must be callable or None')
     if not torch.cuda.is_available():
         raise RuntimeError('flow_imb_memory_pipeline requires CUDA')
-    compression_options = CompressionOptions(
-        mode=checkpoint_compression, coo_eps=compression_eps,
-        atol=compression_atol, rtol=compression_rtol, max_rank=compression_max_rank,
-        oversample=compression_oversample, niter=compression_niter,
-        min_savings=compression_min_savings, seed=compression_seed,
-    )
     if isinstance(gpu_ids, str):
         raw_ids = gpu_ids.split(',')
     elif isinstance(gpu_ids, (int, np.integer)):
@@ -11643,6 +11646,23 @@ def flow_imb_memory_pipeline(
     ode_error_control = str(ode_error_control).lower()
     if ode_error_control not in ('hamiltonian', 'joint'):
         raise ValueError("ode_error_control must be 'hamiltonian' or 'joint'")
+    if execution not in ('auto', 'joint', 'replay'):
+        raise ValueError("execution must be 'auto', 'joint' or 'replay'")
+    can_replay = len(ids) == 1 and solver == 'dopri5' and ode_error_control == 'hamiltonian'
+    if execution == 'replay' and not can_replay:
+        raise ValueError("execution='replay' requires one GPU, dopri5 and Hamiltonian error control")
+    use_replay = can_replay and execution != 'joint'
+    if compression_coo_encoding is None:
+        compression_coo_encoding = 'sliced' if use_replay else 'flat'
+    if compression_phase_aware is None:
+        compression_phase_aware = use_replay
+    compression_options = CompressionOptions(
+        mode=checkpoint_compression, coo_eps=compression_eps,
+        atol=compression_atol, rtol=compression_rtol, max_rank=compression_max_rank,
+        oversample=compression_oversample, niter=compression_niter,
+        min_savings=compression_min_savings, seed=compression_seed,
+        coo_encoding=compression_coo_encoding, phase_aware=compression_phase_aware,
+    )
     if not isinstance(check_operator_finite, (bool, np.bool_)):
         raise ValueError('check_operator_finite must be boolean')
     check_operator_finite = bool(check_operator_finite)
@@ -11845,8 +11865,32 @@ def flow_imb_memory_pipeline(
         h4_norm = h4.reshape(-1).pow(2).mean().sqrt()
         return torch.maximum(h2_norm, h4_norm)
 
-    def _solve(rhs, state, delta, counter):
-        solves[counter] += 1
+    # Keep the three adaptive histories separate. Reverse time uses -eta for
+    # both operator components, avoiding two batch-sized negated derivatives.
+    replays = {}
+    if use_replay:
+        from ..flow_contractions import operator_rhs
+        from ..flow_replay import StageReplay
+
+        def forward_h(h2, h4):
+            return _h_rhs(h2, h4, *forward_masks[0])
+
+        def recompute_h(h2, h4):
+            if stop.is_set():
+                raise RuntimeError('Hamiltonian recomputation cancelled')
+            return _h_rhs(h2, h4, ex_h, no_h)
+
+        def backward_h(h2, h4):
+            return tuple(v.neg_() for v in _h_rhs(h2, h4, *reverse_masks[0]))
+
+        for phase, h_rhs, mask in (('forward_joint', forward_h, forward_masks[0][1]),
+                                   ('recompute_h', recompute_h, no_h),
+                                   ('backward_joint', backward_h, reverse_masks[0][1])):
+            replay_operators = functools.partial(operator_rhs, no=mask)
+            replays[phase] = StageReplay(h_rhs, replay_operators, rtol=rtol, atol=atol,
+                                         reverse=phase == 'backward_joint')
+
+    def _solve_joint(rhs, state, delta):
         # Autonomous equations: local time avoids loss of precision at large l.
         times = torch.tensor([0.0, delta], dtype=torch.float64, device=state[0].device)
         if solver == 'rk4':
@@ -11861,7 +11905,20 @@ def flow_imb_memory_pipeline(
             solution = torch_odeint(rhs, state, times, rtol=rtol, atol=atol,
                                    method=solver, options=options)
         # Clone the endpoint so the two-time-point solver output is not retained.
-        result = tuple(v[-1].detach().clone() for v in solution)
+        return tuple(v[-1].detach().clone() for v in solution)
+
+    def _solve(rhs, state, delta, counter):
+        solves[counter] += 1
+        if use_replay:
+            engine = replays[counter]
+            with torch.no_grad():
+                h, operators = engine.advance(state[:2], state[2:], delta)
+            result = (*h, *operators)
+            nfe[counter] = engine.h_nfe
+            if counter == 'backward_joint':
+                rhs.calls = engine.h_nfe
+        else:
+            result = _solve_joint(rhs, state, delta)
         if check_operator_finite and len(result) > 2:
             if not all(bool(torch.isfinite(value).all()) for value in result[2:]):
                 raise _FlowOperatorNonFiniteError(
@@ -11910,6 +11967,8 @@ def flow_imb_memory_pipeline(
         local_h2, local_h4, local_o2, local_o4 = _make_flow_gpu_batch(
             n, initial_h2, initial_h4, lo, hi, dev)
         forward_states.append([local_h2, local_h4, local_o2, local_o4])
+    if use_replay:
+        del local_h2, local_h4, local_o2, local_o4
     forward_rhs = tuple(_forward_rhs_factory(*forward_masks[rank])
                         for rank in range(gpu_count))
 
@@ -11922,7 +11981,8 @@ def flow_imb_memory_pipeline(
         del initial_h2, initial_h4, init_state
         # Each GPU carries its own evolving H replica. Only the designated
         # sampling owner writes checkpoints; no per-interval H broadcast.
-        print(f'[memory joint] forward={list(forward_devices)}, owner={forward_owner_device}, '
+        engine_name = 'replay' if use_replay else 'joint'
+        print(f'[memory {engine_name}] forward={list(forward_devices)}, owner={forward_owner_device}, '
               f'recompute={device_h}, reverse={list(reverse_devices)}, '
               f'batches={[hi - lo for lo, hi in forward_ranges]}')
         fwd_started = time.perf_counter()
@@ -11939,6 +11999,10 @@ def flow_imb_memory_pipeline(
             h4_ok = h4_cutoff is None or off4 <= h4_cutoff
             if h2_ok and h4_ok:
                 break
+            if use_replay and k == 0:
+                # Release the original O batch before allocating six RK rows.
+                forward_states[0][2:] = replays['forward_joint'].prepare_operators(
+                    forward_states[0][2:])
             delta = float(grid[k + 1] - grid[k])
             def _solve_forward(item):
                 rank, state = item
@@ -11951,6 +12015,8 @@ def flow_imb_memory_pipeline(
                                            enumerate(forward_states)))
             for rank, result in solved:
                 forward_states[rank] = list(result)
+            if use_replay:
+                del result, solved
             owner_h2, owner_h4 = forward_states[owner_rank][:2]
             final_step = k + 1
             if final_step % ckpt_step == 0:
@@ -11977,13 +12043,15 @@ def flow_imb_memory_pipeline(
             flow_termination_reason = 'flow_lmax_insufficient'
         else:
             flow_termination_reason = 'flow_grid_exhausted'
-        print(f'[memory joint] steps={final_step}, H2_offdiag={off2:.3e}, '
+        print(f'[memory {engine_name}] steps={final_step}, H2_offdiag={off2:.3e}, '
               f'H4_offdiag={off4:.3e}, converged={converged}, '
               f'reason={flow_termination_reason}')
         if progress_callback is not None:
             progress_callback(dict(phase='forward_complete', step=final_step,
                 flow_time=float(grid[final_step]), h2_offdiag_max=off2,
                 converged=converged, elapsed_s=time.perf_counter() - started))
+    if use_replay:
+        replays['forward_joint'].reset()
     checkpoint_d2h_bytes = checkpoint_writer.d2h_bytes
     checkpoint_d2h_events = checkpoint_writer.events
     checkpoint_staging_bytes = checkpoint_writer.pinned_peak_bytes
@@ -12028,6 +12096,8 @@ def flow_imb_memory_pipeline(
         torch.cuda.synchronize(dev)
     del forward_operator_states
     del forward_states, forward_rhs
+    if use_replay and final_step:
+        operator_states[0] = list(replays['backward_joint'].prepare_operators(operator_states[0]))
 
     # A worker recomputes on device_h while reverse consumers integrate their
     # local operator batches. Compact checkpoint prefetch has its own slots;
@@ -12239,6 +12309,12 @@ def flow_imb_memory_pipeline(
         copy_stream.wait_stream(torch.cuda.current_stream(dev))
     for dev, compute_stream in zip(reverse_devices, operator_streams):
         compute_stream.wait_stream(torch.cuda.current_stream(dev))
+    if use_replay and final_step:
+        # The initial packed state is produced on the default stream and can
+        # be released as soon as the first reverse endpoint replaces it.
+        for value in operator_states[0]:
+            value.record_stream(stream_h)
+        del value
 
     def _copy_device_tensor(value, target_rank, target_stream):
         """D2D for anchors/migrations/results, with both copy streams explicit."""
@@ -12414,25 +12490,46 @@ def flow_imb_memory_pipeline(
                         done = torch.cuda.Event(enable_timing=True)
                         begin.record(stream_h)
                         recompute_nfe_before = nfe['recompute_h']
-                        history2, history4 = [h2.clone()], [h4.clone()]
+                        if use_replay:
+                            # Write each anchor directly into its final segment slot.
+                            segment_h = tuple(v.new_empty((plan['points'], *v.shape))
+                                              for v in (h2, h4))
+                            segment_h[0][0].copy_(h2)
+                            segment_h[1][0].copy_(h4)
+                        else:
+                            history2, history4 = [h2.clone()], [h4.clone()]
                         # Stop BEFORE the next saved checkpoint: it has already
                         # been used as a right anchor by the preceding block.
                         for mesh in range(plan['start'], plan['end'] - 1):
                             h2, h4 = _solve(_recompute_rhs, (h2, h4),
                                            replay_grid[mesh + 1] - replay_grid[mesh],
                                            'recompute_h')
-                            history2.append(h2)
-                            history4.append(h4)
+                            if use_replay:
+                                point = mesh + 1 - plan['start']
+                                segment_h[0][point].copy_(h2)
+                                segment_h[1][point].copy_(h4)
+                            else:
+                                history2.append(h2)
+                                history4.append(h4)
+                        if use_replay:
+                            # The next segment starts from a different checkpoint.
+                            replays['recompute_h'].reset()
                         if plan['first']:
                             # Final H is already live after physical evolution.
                             # Reuse it directly; no final-checkpoint H2D or solve.
                             h_rank = reverse_devices.index(device_h)
-                            history2.append(_copy_device_tensor(H2, h_rank, stream_h))
-                            history4.append(_copy_device_tensor(H4, h_rank, stream_h))
+                            if use_replay:
+                                segment_h[0][-1].copy_(H2)
+                                segment_h[1][-1].copy_(H4)
+                            else:
+                                history2.append(_copy_device_tensor(H2, h_rank, stream_h))
+                                history4.append(_copy_device_tensor(H4, h_rank, stream_h))
                             transfer_stats['final_anchor_d2d_bytes'] = (
                                 per_h if forward_owner_device != device_h else 0)
-                        segment_h = (torch.stack(history2), torch.stack(history4))
-                        del history2, history4, h2, h4
+                        if not use_replay:
+                            segment_h = (torch.stack(history2), torch.stack(history4))
+                            del history2, history4
+                        del h2, h4
                         done.record(stream_h)
                         recompute_events.append((begin, done))
                         if prefetch:
@@ -12626,6 +12723,9 @@ def flow_imb_memory_pipeline(
                 # is an optional diagnostic; the next step is re-anchored
                 # from segment again.
                 local_o2, local_o4, local_o2i, local_o4i = result[2:]
+                if use_replay:
+                    # Drop the previous batch immediately, even in long segments.
+                    operator_states[rank] = list(result[2:])
                 del result
             operator_states[rank] = [local_o2, local_o4, local_o2i, local_o4i]
             compute_end.record(stream)
@@ -13019,6 +13119,9 @@ def flow_imb_memory_pipeline(
                 telemetry['queue_empty_gets'] += 1
                 telemetry['consumer_queue_wait_s'] += queue_wait
             if kind == 'error':
+                # Single-GPU replay executes the local consumer on this worker.
+                if use_replay and isinstance(packet, _FlowOperatorNonFiniteError):
+                    raise packet
                 raise RuntimeError('Hamiltonian recomputation worker failed') from packet
             if kind == 'consumer_error':
                 raise packet
@@ -13086,6 +13189,8 @@ def flow_imb_memory_pipeline(
         while not work_queue.empty():
             work_queue.get_nowait()
     backward_s = time.perf_counter() - reverse_started
+    if use_replay:
+        replays['backward_joint'].reset()
     transfer_stats['operator_redistribution_bytes'] = int(operator_redistribution_bytes)
 
     # Each GPU reduces its own operators to one site-weighted contribution.
@@ -13261,9 +13366,11 @@ def flow_imb_memory_pipeline(
         'compression_parameters': dict(eps=compression_eps, atol=compression_atol,
                                        rtol=compression_rtol, max_rank=compression_max_rank,
                                        oversample=compression_oversample, niter=compression_niter,
-                                       min_savings=compression_min_savings, seed=compression_seed),
+                                       min_savings=compression_min_savings, seed=compression_seed,
+                                       coo_encoding=compression_options.coo_encoding,
+                                       phase_aware=compression_options.phase_aware),
         'checkpoint_formats': {kind: sum(c.kind == kind for c in checkpoints)
-                               for kind in ('dense', 'coo', 'rsvd')},
+                               for kind in ('dense', 'coo', 'coo_sliced', 'rsvd')},
         'checkpoint_compression_records': [dict(
             step=c.step, format=c.kind, bytes=c.nbytes, device=c.compression_device,
             max_abs_error=c.max_abs_error, max_scaled_error=c.max_scaled_error,
@@ -13318,6 +13425,12 @@ def flow_imb_memory_pipeline(
         'reverse_anchor': 'each_step_right_endpoint',
         'reverse_h_policy': 'recomputed_trajectory_anchor_discard_integrated_h',
         'nfe': nfe, 'ode_solves': solves,
+        'execution': engine_name,
+        'stage_replay': {
+            phase: {name: getattr(engine, name) for name in
+                    ('h_nfe', 'o_nfe', 'fsal_hits', 'step_reuses', 'accepted', 'rejected')}
+            for phase, engine in replays.items()
+        },
         'transfers': transfer_stats,
         'telemetry': telemetry_report,
         'timing': {
@@ -13410,6 +13523,7 @@ def flow_imb_memory_pipeline(*args, retry_joint_on_failure=True, **kwargs):
                 pass
         retry_kwargs = dict(kwargs)
         retry_kwargs['ode_error_control'] = 'joint'
+        retry_kwargs['execution'] = 'joint'
         print("[memory joint] nonfinite operator detected; restarting with "
               "ode_error_control='joint'", flush=True)
         result = _flow_imb_memory_pipeline_impl(*args, **retry_kwargs)

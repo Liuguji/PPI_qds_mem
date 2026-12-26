@@ -203,6 +203,7 @@ def main():
         ('one_step_checkpoints', dict(ckpt_step=1)),
         ('one_segment', dict(ckpt_step=args.qmax + 2)),
         ('single_gpu', dict(gpu_ids=(ids[-1],))),
+        ('joint_integrator', dict(execution='joint')),
         ('fixed_rk4', dict(solver='rk4', substeps=8)),
     ]:
         variant = run(name, t_val=args.t_val, **overrides)
@@ -234,7 +235,9 @@ def main():
 
     with patch.object(flow, '_build_eta_torch', side_effect=injected_failure):
         try:
-            flow.flow_imb_memory_pipeline(**common)
+            # Both local phases share a thread. A single long segment ensures
+            # the first RHS in that thread really is an H reconstruction.
+            flow.flow_imb_memory_pipeline(**{**common, 'ckpt_step': args.qmax})
         except RuntimeError as exc:
             assert isinstance(exc.__cause__, ValueError)
         else:
@@ -250,9 +253,14 @@ def main():
 
     with patch.object(flow, 'torch_odeint', side_effect=consumer_failure):
         try:
-            flow.flow_imb_memory_pipeline(**common)
+            flow.flow_imb_memory_pipeline(**common, execution='joint')
         except ValueError as exc:
             assert 'injected backward error' in str(exc)
+        except RuntimeError as exc:
+            # The original local consumer runs on the recomputation worker.
+            assert str(exc) == 'Hamiltonian recomputation worker failed'
+            assert isinstance(exc.__cause__, ValueError)
+            assert 'injected backward error' in str(exc.__cause__)
         else:
             raise AssertionError('consumer error was not propagated')
     assert not any(t.name == 'memory-flow-recompute' for t in threading.enumerate())
